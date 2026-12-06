@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct UTPKey: Hashable { let peer: NetworkEndpoint; let connection: UInt16 }
 struct UTPWrite { let bytes: Data; var offset = 0; let completion: NetworkWaiter<Void> }
@@ -19,6 +20,54 @@ final class UTPRecord {
 }
 struct UTPTombstone { let expires: TimeInterval; let packet: UTPPacket }
 struct UTPOutbound: Sendable { let id: UUID?; let endpoint: NetworkEndpoint; let packet: UTPPacket }
+
+private final class UTPOutboundQueue: @unchecked Sendable {
+	private struct State {
+		var buffer: [UTPOutbound?] = Array(repeating: nil, count: 512)
+		var head = 0
+		var count = 0
+		var finished = false
+	}
+	private let state = OSAllocatedUnfairLock(initialState: State())
+	let signal = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+	func enqueue(_ item: UTPOutbound) -> Bool {
+		let accepted = state.withLock { state -> Bool in
+			guard !state.finished, state.count < state.buffer.count else { return false }
+			let tail = (state.head + state.count) % state.buffer.count
+			state.buffer[tail] = item
+			state.count += 1
+			return true
+		}
+		if accepted { signal.continuation.yield(()) }
+		return accepted
+	}
+	func takeBatch(maximum: Int) -> [UTPOutbound] {
+		state.withLock { state in
+			let take = min(maximum, state.count)
+			guard take > 0 else { return [] }
+			var result: [UTPOutbound] = []
+			result.reserveCapacity(take)
+			for _ in 0..<take {
+				result.append(state.buffer[state.head]!)
+				state.buffer[state.head] = nil
+				state.head = (state.head + 1) % state.buffer.count
+			}
+			state.count -= take
+			return result
+		}
+	}
+	func finish() {
+		state.withLock { state in
+			state.finished = true
+			while state.count > 0 {
+				state.buffer[state.head] = nil
+				state.head = (state.head + 1) % state.buffer.count
+				state.count -= 1
+			}
+		}
+		signal.continuation.finish()
+	}
+}
 
 public struct UTPStatistics: Sendable {
 	public let connections: Int
@@ -41,7 +90,8 @@ public actor UTPTransport {
 	var accepted: [UUID] = []
 	var acceptor: NetworkWaiter<UTPStream>?
 	var pump: Task<Void, Never>?, ticker: Task<Void, Never>?, writer: Task<Void, Never>?
-	let outbound = AsyncStream<UTPOutbound>.makeStream(bufferingPolicy: .bufferingOldest(512))
+	private let outbound = UTPOutboundQueue()
+	private let live = OSAllocatedUnfairLock(initialState: (closed: false, ids: Set<UUID>()))
 	var closed = false
 	var failed = false
 	var stopping: Task<Void, Never>?
@@ -62,17 +112,44 @@ public actor UTPTransport {
 		try Task.checkCancellation()
 		try await dispatcher.claimUTP(ownership)
 		do {
-			let packets = try await dispatcher.subscribeUTP(ownership), clock = clock, dispatcher = dispatcher, outgoing = outbound.stream
+			let packets = try await dispatcher.subscribeUTP(ownership), clock = clock, dispatcher = dispatcher, outgoing = outbound, live = live
 			try Task.checkCancellation()
 			pump = Task { [weak self] in for await packet in packets { if Task.isCancelled { break }; await self?.receive(packet) }; await self?.transportEnded() }
 			ticker = Task { [weak self] in do { while !Task.isCancelled { try await clock.sleep(for: 0.05); if let self { await self.tick() } else { return } } } catch {} }
 			writer = Task { [weak self] in
-				for await item in outgoing {
-					if Task.isCancelled { break }
-					if let id = item.id, await self?.canSend(id) != true { continue }
-					do { var packet = item.packet; packet.timestamp = utpTimestamp(clock.now()); try await dispatcher.send(packet.encoded(), to: item.endpoint) }
-					catch is CancellationError { break }
-					catch { await self?.sendFailed(item.id, error: error) }
+				for await _ in outgoing.signal.stream {
+					while !Task.isCancelled {
+						let batch = outgoing.takeBatch(maximum: 32)
+						guard !batch.isEmpty else { break }
+						let now = utpTimestamp(clock.now())
+						var encoded: [(Data, NetworkEndpoint)] = []
+						var owners: [UUID?] = []
+						encoded.reserveCapacity(batch.count)
+						owners.reserveCapacity(batch.count)
+						for item in batch {
+							if let id = item.id {
+								let ok = live.withLock { !$0.closed && $0.ids.contains(id) }
+								if !ok { continue }
+							}
+							var packet = item.packet
+							packet.timestamp = now
+							do {
+								encoded.append((try packet.encoded(), item.endpoint))
+								owners.append(item.id)
+							} catch {
+								await self?.sendFailed(item.id, error: error)
+							}
+						}
+						guard !encoded.isEmpty else { continue }
+						do {
+							let failures = try await dispatcher.sendBatch(encoded)
+							for (index, error) in failures { await self?.sendFailed(owners[index], error: error) }
+						} catch is CancellationError {
+							return
+						} catch {
+							for id in owners { await self?.sendFailed(id, error: error) }
+						}
+					}
 				}
 			}
 		} catch { await dispatcher.releaseUTP(ownership); throw error }
@@ -83,10 +160,10 @@ public actor UTPTransport {
 	}
 	var incomingBytes: Int { records.values.reduce(0) { $0 + $1.state.buffered } }
 	var outgoingBytes: Int { records.values.reduce(0) { $0 + ($1.writer?.bytes.count ?? 0) + $1.state.inFlight } }
-	func canSend(_ id: UUID) -> Bool { !closed && records[id] != nil }
+	func registerLive(_ id: UUID) { _ = live.withLock { $0.ids.insert(id) } }
 	func window(_ record: UTPRecord) -> Int { min(max(0, 262_144 - record.state.buffered), max(0, 16_777_216 - incomingBytes)) }
 	func enqueue(_ packet: UTPPacket, to endpoint: NetworkEndpoint, id: UUID? = nil) {
-		if case .dropped = outbound.continuation.yield(UTPOutbound(id: id, endpoint: endpoint, packet: packet)) { droppedPackets += 1 }
+		if !outbound.enqueue(UTPOutbound(id: id, endpoint: endpoint, packet: packet)) { droppedPackets += 1 }
 	}
 	func stream(_ record: UTPRecord) -> UTPStream { UTPStream(owner: self, id: record.id, endpoint: record.endpoint, leases: record.leases, end: record.end) }
 	public func connect(to peer: NetworkEndpoint, timeout: TimeInterval = 10, budget extra: TCPPeerBudget? = nil) async throws -> UTPStream {
@@ -104,7 +181,7 @@ public actor UTPTransport {
 		}
 		let record = UTPRecord(endpoint: peer, state: UTPState(outgoing: true, id: connection, sequence: UInt16.random(in: 0...65535), now: now), leases: leases, now: now)
 		let opened = NetworkWaiter<UTPStream>(); record.opened = opened; record.claimed = true
-		records[record.id] = record; routes[UTPKey(peer: peer, connection: connection)] = record.id
+		records[record.id] = record; routes[UTPKey(peer: peer, connection: connection)] = record.id; registerLive(record.id)
 		enqueue(record.state.initial(window: window(record), now: now), to: peer, id: record.id)
 		do { return try await opened.value(timeout: timeout, clock: clock) } catch { abort(record.id, error: error); throw error }
 	}
@@ -143,6 +220,7 @@ public actor UTPTransport {
 	}
 	func abort(_ id: UUID, error: Error = NetworkFailure.closed, reset: Bool = true) {
 		guard let record = records.removeValue(forKey: id) else { return }
+		_ = live.withLock { $0.ids.remove(id) }
 		let key = UTPKey(peer: record.endpoint, connection: record.state.receiveID); routes[key] = nil; accepted.removeAll { $0 == id }
 		retransmissions += record.state.retransmissions
 		let acknowledgement = record.state.packet(.state, sequence: record.state.next, window: 0, now: clock.now())
@@ -159,16 +237,17 @@ public actor UTPTransport {
 	}
 	private func finishShutdown() async {
 		closed = true
+		live.withLock { $0.closed = true; $0.ids.removeAll() }
 		acceptor?.resolve(.failure(NetworkFailure.closed)); acceptor = nil
 		for id in Array(records.keys) { abort(id, reset: false) }
-		pump?.cancel(); ticker?.cancel(); writer?.cancel(); outbound.continuation.finish()
+		pump?.cancel(); ticker?.cancel(); writer?.cancel(); outbound.finish()
 		if let pump { await pump.value }; if let ticker { await ticker.value }; if let writer { await writer.value }
 		pump = nil; ticker = nil; writer = nil; await dispatcher.releaseUTP(ownership)
 	}
 	func transportEnded() { if !closed { failed = true; Task { await self.shutdown() } } }
 	func sendFailed(_ id: UUID?, error: Error) { if error as? NetworkFailure != .backpressure, let id { abort(id, error: error, reset: false) } }
 	deinit {
-		pump?.cancel(); ticker?.cancel(); writer?.cancel(); outbound.continuation.finish()
+		pump?.cancel(); ticker?.cancel(); writer?.cancel(); outbound.finish()
 		let dispatcher = dispatcher, ownership = ownership; Task { await dispatcher.releaseUTP(ownership) }
 	}
 }

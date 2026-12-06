@@ -62,6 +62,10 @@ public actor UDPDispatcher {
 		guard !closed else { throw NetworkFailure.closed }
 		try await transport.send(data, to: peer)
 	}
+	func sendBatch(_ packets: [(Data, NetworkEndpoint)]) async throws -> [(Int, Error)] {
+		guard !closed else { throw NetworkFailure.closed }
+		return try await transport.sendBatch(packets)
+	}
 	public func subscribe(_ channel: UDPChannel) throws -> AsyncStream<NetworkDatagram> {
 		try subscription(channel)
 	}

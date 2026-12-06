@@ -11,7 +11,21 @@ public protocol DatagramTransport: Sendable {
 	var localEndpoint: NetworkEndpoint { get }
 	var datagrams: AsyncStream<NetworkDatagram> { get }
 	func send(_ data: Data, to endpoint: NetworkEndpoint) async throws
+	func sendBatch(_ packets: [(Data, NetworkEndpoint)]) async throws -> [(Int, Error)]
 	func shutdown() async throws
+}
+
+public extension DatagramTransport {
+	func sendBatch(_ packets: [(Data, NetworkEndpoint)]) async throws -> [(Int, Error)] {
+		var failures: [(Int, Error)] = []
+		for (index, (data, endpoint)) in packets.enumerated() {
+			try Task.checkCancellation()
+			do { try await send(data, to: endpoint) }
+			catch is CancellationError { throw CancellationError() }
+			catch { failures.append((index, error)) }
+		}
+		return failures
+	}
 }
 
 /// DatagramSocket owns one nonblocking Darwin UDP socket and a bounded single-consumer stream.
@@ -64,6 +78,27 @@ public final class DatagramSocket: DatagramTransport, @unchecked Sendable {
 			else { waiter.resolve(.failure(errno == EAGAIN || errno == EWOULDBLOCK ? NetworkFailure.backpressure : NetworkFailure.system(errno))) }
 		}
 		try await waiter.value(timeout: 10, clock: ContinuousTransportClock())
+	}
+	public func sendBatch(_ packets: [(Data, NetworkEndpoint)]) async throws -> [(Int, Error)] {
+		try Task.checkCancellation()
+		guard !packets.isEmpty else { return [] }
+		let waiter = NetworkWaiter<[(Int, Error)]>()
+		queue.async { [self] in
+			guard waiter.isPending else { return }
+			guard !lock.withLock({ closed }) else { waiter.resolve(.failure(NetworkFailure.closed)); return }
+			var failures: [(Int, Error)] = []
+			for (index, (data, endpoint)) in packets.enumerated() {
+				guard !data.isEmpty, data.count <= 65_507, endpoint.port > 0, endpoint.address.isIPv6 == localEndpoint.address.isIPv6 else {
+					failures.append((index, NetworkFailure.invalid("UDP packet or destination"))); continue
+				}
+				let count = data.withUnsafeBytes { bytes in endpoint.withSockAddr { sendto(fd, bytes.baseAddress, bytes.count, 0, $0, $1) } }
+				if count != data.count {
+					failures.append((index, errno == EAGAIN || errno == EWOULDBLOCK ? NetworkFailure.backpressure : NetworkFailure.system(errno)))
+				}
+			}
+			waiter.resolve(.success(failures))
+		}
+		return try await waiter.value(timeout: 10, clock: ContinuousTransportClock())
 	}
 	private func receive() {
 		guard !lock.withLock({ closed }) else { return }

@@ -28,6 +28,7 @@ struct UTPState: Sendable {
 	var flights: [UTPFlight] = []
 	var reordered: [UInt16: UTPPacket] = [:]
 	var ready = Data()
+	var readyOffset = 0
 	var remoteFin: UInt16?
 	var localFin: UInt16?
 	var finAcknowledged = false
@@ -47,10 +48,31 @@ struct UTPState: Sendable {
 		if outgoing { flights = [UTPFlight(sequence: sequence, type: .syn, payload: Data(), sent: now)] }
 		else { remoteWindow = Int(syn!.window); windowTimestamp = syn!.timestamp; windowSequence = syn!.sequence; replyDelay = utpTimestamp(now) &- syn!.timestamp; needsACK = true }
 	}
-	var buffered: Int { ready.count + reordered.values.reduce(0) { $0 + $1.payload.count } }
+	var readyCount: Int { ready.count - readyOffset }
+	var buffered: Int { readyCount + reordered.values.reduce(0) { $0 + $1.payload.count } }
 	var inFlight: Int { flights.reduce(0) { $0 + $1.payload.count } }
-	var eof: Bool { remoteFin == received && remoteFin != nil && ready.isEmpty }
+	var eof: Bool { remoteFin == received && remoteFin != nil && readyCount == 0 }
 	var writeFinished: Bool { localFin != nil }
+	mutating func takeReady(maximum: Int) -> Data {
+		let available = readyCount
+		guard available > 0, maximum > 0 else { return Data() }
+		let count = min(maximum, available)
+		let start = ready.startIndex + readyOffset
+		let bytes = ready.subdata(in: start..<(start + count))
+		readyOffset += count
+		if readyOffset == ready.count {
+			ready.removeAll(keepingCapacity: true)
+			readyOffset = 0
+		} else if readyOffset >= 65536 && readyOffset * 2 >= ready.count {
+			let remaining = ready.count - readyOffset
+			ready.withUnsafeMutableBytes { raw in
+				if let base = raw.baseAddress { memmove(base, base.advanced(by: readyOffset), remaining) }
+			}
+			ready.count = remaining
+			readyOffset = 0
+		}
+		return bytes
+	}
 	func packet(_ type: UTPPacketType, sequence: UInt16, window: Int, now: TimeInterval, payload: Data = Data()) -> UTPPacket {
 		var selective = Data(repeating: 0, count: 16)
 		for key in reordered.keys {
@@ -82,11 +104,12 @@ struct UTPState: Sendable {
 			remoteWindow = Int(incoming.window); windowTimestamp = incoming.timestamp; windowSequence = incoming.sequence
 		}
 		if validACK {
+			let selectiveStart = incoming.selective.startIndex
 			var removed: [UTPFlight] = []
 			flights.removeAll { flight in
 				let distance = utpDistance(flight.sequence, ack)
 				let bit = distance - 2
-				let selective = bit >= 0 && bit < incoming.selective.count * 8 && incoming.selective[bit / 8] & (1 << (bit % 8)) != 0
+				let selective = bit >= 0 && bit < incoming.selective.count * 8 && incoming.selective[selectiveStart + bit / 8] & (1 << (bit % 8)) != 0
 				if !utpBefore(ack, flight.sequence) || selective { removed.append(flight); return true }; return false
 			}
 			let bytes = removed.reduce(0) { $0 + $1.payload.count }
@@ -98,7 +121,7 @@ struct UTPState: Sendable {
 			acknowledged = ack
 			congestion.acknowledged(bytes: bytes, delay: incoming.difference, now: now)
 			if let missing = flights.first {
-				let later = (0..<incoming.selective.count * 8).filter { bit in incoming.selective[bit / 8] & (1 << (bit % 8)) != 0 && utpBefore(missing.sequence, ack &+ UInt16(bit + 2)) }.count
+				let later = (0..<incoming.selective.count * 8).filter { bit in incoming.selective[selectiveStart + bit / 8] & (1 << (bit % 8)) != 0 && utpBefore(missing.sequence, ack &+ UInt16(bit + 2)) }.count
 				if duplicateACKs >= 3 || later >= 3 { fastResend = true }
 			}
 		}
@@ -129,7 +152,8 @@ struct UTPState: Sendable {
 			let allowance = min(remoteWindow, Int(congestion.window)) - inFlight
 			let count = min(congestion.packetSize, allowance, bytes.count - offset)
 			guard count > 0 else { break }
-			let payload = bytes.subdata(in: offset..<offset + count), sequence = next; next &+= 1; offset += count
+			let start = bytes.startIndex + offset
+			let payload = bytes[start..<(start + count)], sequence = next; next &+= 1; offset += count
 			flights.append(UTPFlight(sequence: sequence, type: .data, payload: payload, sent: now))
 			packets.append(packet(.data, sequence: sequence, window: window, now: now, payload: payload)); needsACK = false
 		}; return packets

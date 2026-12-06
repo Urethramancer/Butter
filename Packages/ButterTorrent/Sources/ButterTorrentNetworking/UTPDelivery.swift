@@ -22,7 +22,7 @@ extension UTPTransport {
 		guard records.count < maximumConnections, accepted.count < 32, let lease = budget.acquire() else { reject(packet, peer: datagram.source); return }
 		let now = clock.now(), state = UTPState(outgoing: false, id: packet.connection, sequence: UInt16.random(in: 0...65535), syn: packet, now: now)
 		let record = UTPRecord(endpoint: datagram.source, state: state, leases: [lease], now: now)
-		records[record.id] = record; routes[key] = record.id
+		records[record.id] = record; routes[key] = record.id; registerLive(record.id)
 		enqueue(record.state.initial(window: window(record), now: now), to: record.endpoint, id: record.id)
 		if let waiter = acceptor, waiter.isPending {
 			acceptor = nil; record.claimed = true
@@ -42,8 +42,8 @@ extension UTPTransport {
 			record.opened = nil; _ = opened.resolve(.success(stream(record)))
 		}
 		if let (maximum, waiter) = record.reader {
-			if !record.state.ready.isEmpty {
-				let bytes = Data(record.state.ready.prefix(maximum)); record.state.ready = Data(record.state.ready.dropFirst(bytes.count))
+			if record.state.readyCount > 0 {
+				let bytes = record.state.takeReady(maximum: maximum)
 				record.reader = nil; waiter.resolve(.success(bytes)); record.state.needsACK = true
 			} else if record.state.eof { record.reader = nil; waiter.resolve(.success(Data())) }
 		}
