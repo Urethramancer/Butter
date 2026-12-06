@@ -22,7 +22,7 @@ extension TorrentStorage {
 	/// Write failures throw; verification failures are returned after successful writes.
 	public func writeAndVerifyBatch(_ writes: [StorageWrite], piece: Int, bufferBudget: DownloadWriteBufferBudget? = nil) async throws -> Result<Bool, Error> {
 		let result = try await performWriteBatch(writes, bufferBudget: bufferBudget, verifiedPiece: piece) { state, cancellation, scratchRange in
-			let verified = Result { try state.verify(piece: piece, writtenScratchRange: scratchRange, profileKind: .verificationInWrite, check: cancellation.check) }
+			let verified = Result { try state.verify(piece: piece, writtenScratchRange: scratchRange, freshlyWritten: true, profileKind: .verificationInWrite, check: cancellation.check) }
 			return (verified, state.checkpointDeadline)
 		}
 		armCheckpointTimer(result.1); return result.0
@@ -41,7 +41,7 @@ extension TorrentStorage {
 }
 
 extension StorageState {
-	private func invalidateWriteTargets(_ segments: [[StorageLayout.Segment]]) throws {
+	private func invalidateWriteTargets(_ segments: [[StorageLayout.Segment]]) throws -> (singleFile: Int, singleStamp: FileStamp?, stamps: [Int: FileStamp?]) {
 		var singleTarget = -1
 		var multipleTargets = false
 		var targets: Set<Int> = []
@@ -60,21 +60,27 @@ extension StorageState {
 			}
 		}
 		if !multipleTargets {
-			guard singleTarget >= 0 else { writeProfile?.count("targetFiles", 0); return }
+			guard singleTarget >= 0 else { writeProfile?.count("targetFiles", 0); return (-1, nil, [:]) }
 			writeProfile?.count("targetFiles", 1)
 			let (directory, path) = location(singleTarget)
-			try reconcileFile(singleTarget, stamp: try directory.inspect(path))
-			return
+			let stamp = try directory.inspect(path)
+			try reconcileFile(singleTarget, stamp: stamp)
+			return (singleTarget, stamp, [:])
 		}
 		writeProfile?.count("targetFiles", targets.count)
 		let scan = StorageStampScan()
 		// Inspect every target before changing progress. Other files are checked by
 		// verification, snapshots, checkpoints and filesystem-operation barriers.
-		let current = try targets.sorted().map { index in
+		var stamps: [Int: FileStamp?] = [:]
+		stamps.reserveCapacity(targets.count)
+		let current = try targets.sorted().map { index -> (Int, FileStamp?) in
 			let (directory, path) = location(index)
-			return (index, try scan.inspect(path, in: directory))
+			let stamp = try scan.inspect(path, in: directory)
+			stamps[index] = stamp
+			return (index, stamp)
 		}
 		for (index, stamp) in current { try reconcileFile(index, stamp: stamp) }
+		return (-1, nil, stamps)
 	}
 	static func validateWrites(_ writes: [StorageWrite], maximumBytes: Int, maximumCount: Int) throws {
 		guard !writes.isEmpty, writes.count <= maximumCount else { throw StorageFailure.limit("write batch blocks") }
@@ -118,15 +124,16 @@ extension StorageState {
 		}
 		StorageDiagnostics.count(.writeBatches); StorageDiagnostics.count(.writeBlocks, writes.count)
 		profile?.enter(.targetInspection)
-		try invalidateWriteTargets(segments)
+		let inspectedTargets = try invalidateWriteTargets(segments)
 		profile?.enter(.progressInvalidation)
+		var savedDuringInvalidation = false
 		let firstPiece = writes[0].piece
 		if writes.allSatisfy({ $0.piece == firstPiece }) {
 			let wasCommitted = committedContains(firstPiece)
 			record.set(firstPiece, false); recoveryChecked[firstPiece / 8] &= ~UInt8(128 >> (firstPiece % 8))
 			if wasCommitted {
 				// Leave invalidated bits false after failure: save may detect an external edit.
-				try save()
+				try save(); savedDuringInvalidation = true
 			}
 			try forgetPendingVerification(firstPiece)
 		} else {
@@ -135,12 +142,15 @@ extension StorageState {
 			for piece in pieces { record.set(piece, false); recoveryChecked[piece / 8] &= ~UInt8(128 >> (piece % 8)) }
 			if !invalidated.isEmpty {
 				// Leave invalidated bits false after failure: save may detect an external edit.
-				try save()
+				try save(); savedDuringInvalidation = true
 			}
 			for piece in pieces { try forgetPendingVerification(piece) }
 		}
+		let initialSingleFile = savedDuringInvalidation ? -1 : inspectedTargets.singleFile
+		let initialSingleStamp = savedDuringInvalidation ? nil : inspectedTargets.singleStamp
+		let initialStamps = savedDuringInvalidation ? [:] : inspectedTargets.stamps
 		if coalescing {
-			let scratchRange = try writeContiguousRanges(writes, segments: segments, verifiedPiece: verifiedPiece, check: checked); outcome = "succeeded"; return scratchRange
+			let scratchRange = try writeContiguousRanges(writes, segments: segments, verifiedPiece: verifiedPiece, initialSingleFile: initialSingleFile, initialSingleStamp: initialSingleStamp, initialStamps: initialStamps, check: checked); outcome = "succeeded"; return scratchRange
 		}
 		var batchStamps: [Int: FileStamp] = [:]
 		do {
@@ -155,7 +165,8 @@ extension StorageState {
 					profile?.enter(.descriptorAcquisition)
 					profile?.count("descriptorAcquisitions")
 					let (directory, path) = location(segment.file)
-					let (file, openedStamp, verifiedStamp) = try acquireWriteFile(segment.file, directory: directory, path: path, batchStamp: batchStamps[segment.file], profile: profile)
+					let initialStamp = segment.file == initialSingleFile ? initialSingleStamp : (initialStamps[segment.file] ?? nil)
+					let (file, openedStamp, verifiedStamp) = try acquireWriteFile(segment.file, directory: directory, path: path, batchStamp: batchStamps[segment.file], initialStamp: initialStamp, profile: profile)
 					if batchStamps[segment.file] == nil { batchStamps[segment.file] = openedStamp }
 					profile?.enter(.prewriteChecks)
 					// Re-check even the first open: replacement can occur after the initial scan.

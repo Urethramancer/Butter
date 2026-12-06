@@ -108,9 +108,13 @@ extension StorageState {
 		}
 		if case .batched(_, let bytes) = checkpointPolicy, pendingVerifiedBytes >= bytes { try save() }
 	}
-	func prepareVerification(of piece: Int) throws {
+	func willSaveBeforeVerification(of piece: Int) throws -> Bool {
 		if case .batched(_, let bytes) = checkpointPolicy, !record.contains(piece), pendingVerifiedBytes > 0,
-			try payloadBytes(piece) > bytes - pendingVerifiedBytes { try save() }
+			try payloadBytes(piece) > bytes - pendingVerifiedBytes { return true }
+		return false
+	}
+	func prepareVerification(of piece: Int) throws {
+		if try willSaveBeforeVerification(of: piece) { try save() }
 	}
 	func forgetPendingVerification(_ piece: Int) throws {
 		let mask = UInt8(128 >> (piece % 8))

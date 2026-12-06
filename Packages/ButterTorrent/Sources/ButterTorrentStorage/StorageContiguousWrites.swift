@@ -8,7 +8,7 @@ extension StorageState {
 		var bytes: Range<Int>
 	}
 	// Validation and durable invalidation have completed before allocating this buffer.
-	@discardableResult func writeContiguousRanges(_ writes: [StorageWrite], segments: [[StorageLayout.Segment]], verifiedPiece: Int? = nil, check: () throws -> Void) throws -> Range<Int>? {
+	@discardableResult func writeContiguousRanges(_ writes: [StorageWrite], segments: [[StorageLayout.Segment]], verifiedPiece: Int? = nil, initialSingleFile: Int = -1, initialSingleStamp: FileStamp? = nil, initialStamps: [Int: FileStamp?] = [:], check: () throws -> Void) throws -> Range<Int>? {
 		let profile = writeProfile
 		profile?.enter(.packing)
 		let sorted = writes.indices.sorted {
@@ -64,7 +64,8 @@ extension StorageState {
 				profile?.count("descriptorAcquisitions")
 				let (directory, path) = location(range.file)
 				let existingBatchStamp = range.file == firstBatchFile ? firstBatchStamp : extraBatchStamps[range.file]
-				let (file, openedStamp, verifiedStamp) = try acquireWriteFile(range.file, directory: directory, path: path, batchStamp: existingBatchStamp, profile: profile)
+				let initialStamp = range.file == initialSingleFile ? initialSingleStamp : (initialStamps[range.file] ?? nil)
+				let (file, openedStamp, verifiedStamp) = try acquireWriteFile(range.file, directory: directory, path: path, batchStamp: existingBatchStamp, initialStamp: initialStamp, profile: profile)
 				if existingBatchStamp == nil {
 					if firstBatchFile < 0 { firstBatchFile = range.file; firstBatchStamp = openedStamp }
 					else { extraBatchStamps[range.file] = openedStamp }

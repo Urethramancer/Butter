@@ -190,8 +190,13 @@ final class StorageState: @unchecked Sendable {
 		} catch { coordinator.release(owner); throw error }
 	}
 	deinit { closeOpenWriteFiles(); releaseScratch(); coordinator.release(owner) }
-	func acquireWriteFile(_ index: Int, directory: StorageDirectory, path: String, batchStamp: FileStamp?, profile: StorageWriteProfile?) throws -> (fd: Int32, stamp: FileStamp, verifiedStamp: FileStamp?) {
+	func acquireWriteFile(_ index: Int, directory: StorageDirectory, path: String, batchStamp: FileStamp?, initialStamp: FileStamp? = nil, profile: StorageWriteProfile?) throws -> (fd: Int32, stamp: FileStamp, verifiedStamp: FileStamp?) {
 		if let cached = openWriteFiles[index] {
+			if batchStamp == nil, let initialStamp, initialStamp == cached.stamp {
+				profile?.count("descriptorHits")
+				StorageDiagnostics.count(.writeDescriptorCacheHits)
+				return (cached.fd, cached.stamp, initialStamp)
+			}
 			if let verified = try directory.verifyWritable(path, expected: cached.stamp, exactStamp: batchStamp == nil) {
 				profile?.count("descriptorHits")
 				StorageDiagnostics.count(.writeDescriptorCacheHits)
@@ -202,7 +207,7 @@ final class StorageState: @unchecked Sendable {
 		} else if batchStamp != nil {
 			throw StorageFailure.invalid("payload replaced during write batch")
 		}
-		if openWriteFiles.count == 8 {
+		if openWriteFiles.count == 32 {
 			let oldest = openWriteOrder.removeFirst()
 			if let entry = openWriteFiles.removeValue(forKey: oldest) {
 				profile?.enter(.cleanup)
@@ -400,41 +405,74 @@ final class StorageState: @unchecked Sendable {
 		try writeOperations([StorageWrite(piece: piece, offset: offset, data: data)], maximumBytes: 1_048_576, maximumCount: 1, check: check)
 	}
 
-	func verify(piece: Int, writtenScratchRange: Range<Int>? = nil, profileKind: StorageSynchronousProfile.Kind = .verification, check: () throws -> Void) throws -> Bool {
+	func verify(piece: Int, writtenScratchRange: Range<Int>? = nil, freshlyWritten: Bool = false, profileKind: StorageSynchronousProfile.Kind = .verification, check: () throws -> Void) throws -> Bool {
 		let profile = beginVerificationProfile(profileKind); defer { finishVerificationProfile(profile) }
 		try ready()
 		let length = try layout.length(of: piece)
 		let generationBefore = integrityGeneration
-		let before = try observe(piece: piece)
-		try prepareVerification(of: piece)
-		let wasVerified = record.contains(piece); record.set(piece, false)
+		let willSave = try willSaveBeforeVerification(of: piece)
 		let valid: Bool
-		if let range = writtenScratchRange,
-			integrityGeneration == generationBefore,
-			before.allSatisfy({ $0.stamp != nil }),
+		let wasVerified: Bool
+		if freshlyWritten, !willSave,
+			let range = writtenScratchRange,
 			range.count == length,
 			range.upperBound <= scratchBuffer.count,
 			let base = scratchBuffer.baseAddress {
+			wasVerified = record.contains(piece); record.set(piece, false)
 			pieceAssembly.discard(piece: piece)
 			let expected = merkle.expected(piece)
 			if merkle.index.enabled && expected == nil { throw StorageFailure.missingHashes }
 			try check()
 			let result = try digestPieceBuffer(piece, bytes: UnsafeRawBufferPointer(start: base.advanced(by: range.lowerBound), count: range.count))
-			guard try observe(piece: piece) == before else { throw StorageFailure.invalid("payload changed during verification") }
+			let after = try observe(piece: piece)
+			guard integrityGeneration == generationBefore, after.allSatisfy({ $0.stamp != nil }) else {
+				throw StorageFailure.invalid("payload changed during verification")
+			}
 			valid = result.legacyValid && result.root == expected
-		} else if integrityGeneration == generationBefore,
-			before.allSatisfy({ $0.stamp != nil }),
+		} else if freshlyWritten, !willSave,
 			let assembled = pieceAssembly.takeComplete(piece: piece, expectedLength: length) {
 			defer { pieceAssembly.recycle(assembled) }
+			wasVerified = record.contains(piece); record.set(piece, false)
 			let expected = merkle.expected(piece)
 			if merkle.index.enabled && expected == nil { throw StorageFailure.missingHashes }
 			try check()
 			let result = try digestPieceBuffer(piece, bytes: UnsafeRawBufferPointer(start: assembled.baseAddress, count: length))
-			guard try observe(piece: piece) == before else { throw StorageFailure.invalid("payload changed during verification") }
+			let after = try observe(piece: piece)
+			guard integrityGeneration == generationBefore, after.allSatisfy({ $0.stamp != nil }) else {
+				throw StorageFailure.invalid("payload changed during verification")
+			}
 			valid = result.legacyValid && result.root == expected
 		} else {
-			pieceAssembly.discard(piece: piece)
-			valid = try checkedPiece(piece, before: before, check: check).valid
+			let before = try observe(piece: piece)
+			try prepareVerification(of: piece)
+			wasVerified = record.contains(piece); record.set(piece, false)
+			if let range = writtenScratchRange,
+				integrityGeneration == generationBefore,
+				before.allSatisfy({ $0.stamp != nil }),
+				range.count == length,
+				range.upperBound <= scratchBuffer.count,
+				let base = scratchBuffer.baseAddress {
+				pieceAssembly.discard(piece: piece)
+				let expected = merkle.expected(piece)
+				if merkle.index.enabled && expected == nil { throw StorageFailure.missingHashes }
+				try check()
+				let result = try digestPieceBuffer(piece, bytes: UnsafeRawBufferPointer(start: base.advanced(by: range.lowerBound), count: range.count))
+				guard try observe(piece: piece) == before else { throw StorageFailure.invalid("payload changed during verification") }
+				valid = result.legacyValid && result.root == expected
+			} else if integrityGeneration == generationBefore,
+				before.allSatisfy({ $0.stamp != nil }),
+				let assembled = pieceAssembly.takeComplete(piece: piece, expectedLength: length) {
+				defer { pieceAssembly.recycle(assembled) }
+				let expected = merkle.expected(piece)
+				if merkle.index.enabled && expected == nil { throw StorageFailure.missingHashes }
+				try check()
+				let result = try digestPieceBuffer(piece, bytes: UnsafeRawBufferPointer(start: assembled.baseAddress, count: length))
+				guard try observe(piece: piece) == before else { throw StorageFailure.invalid("payload changed during verification") }
+				valid = result.legacyValid && result.root == expected
+			} else {
+				pieceAssembly.discard(piece: piece)
+				valid = try checkedPiece(piece, before: before, check: check).valid
+			}
 		}
 		if valid { try requireFlush(piece: piece) }
 		record.set(piece, valid)
