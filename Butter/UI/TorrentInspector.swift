@@ -75,16 +75,62 @@ struct FileNode: Identifiable {
 	var id: String { path }
 	var isFolder: Bool { !children.isEmpty }
 	var title: String { (path as NSString).lastPathComponent }
-	var selection: NSControl.StateValue { let selected = files.filter(\.selected).count; return selected == files.count ? .on : selected == 0 ? .off : .mixed }
+	var selection: NSControl.StateValue {
+		var selected = 0
+		for file in files where file.selected { selected += 1 }
+		return selected == files.count ? .on : selected == 0 ? .off : .mixed
+	}
 	func matches(_ search: String) -> Bool { search.isEmpty || files.contains { $0.path.localizedCaseInsensitiveContains(search) || $0.original.localizedCaseInsensitiveContains(search) } }
-	static func tree(_ files: [TransferFile], prefix: String = "", depth: Int = 0) -> [FileNode] {
-		let grouped = Dictionary(grouping: files) { $0.path.split(separator: "/").dropFirst(depth).first.map(String.init) ?? "" }
-		return grouped.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.filter { !$0.isEmpty }.map { name in
-			let members = grouped[name]!, path = prefix.isEmpty ? name : prefix + "/" + name
-			let nested = members.filter { $0.path.split(separator: "/").count > depth + 1 }
-			let original = members.first!.original.split(separator: "/").prefix(depth + 1).joined(separator: "/")
-			return FileNode(path: path, original: original, files: members, children: tree(nested, prefix: path, depth: depth + 1))
+	private final class Builder {
+		let name: String
+		let path: String
+		let original: String
+		var files: [TransferFile] = []
+		var children: [String: Builder] = [:]
+		init(name: String, path: String, original: String) {
+			self.name = name; self.path = path; self.original = original
 		}
+		func build() -> FileNode {
+			let sorted = children.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map { $0.build() }
+			return FileNode(path: path, original: original, files: files, children: sorted)
+		}
+	}
+	static func tree(_ files: [TransferFile]) -> [FileNode] {
+		var roots: [String: Builder] = [:]
+		for file in files {
+			let parts = file.path.split(separator: "/")
+			guard !parts.isEmpty else { continue }
+			var originalParts: [Substring]?
+			var current: Builder?
+			var path = ""
+			for depth in parts.indices {
+				let name = String(parts[depth])
+				path = depth == 0 ? name : path + "/" + name
+				let next: Builder
+				if let parent = current {
+					if let existing = parent.children[name] {
+						next = existing
+					} else {
+						let orig = originalParts ?? file.original.split(separator: "/")
+						originalParts = orig
+						let created = Builder(name: name, path: path, original: orig.prefix(depth + 1).joined(separator: "/"))
+						parent.children[name] = created
+						next = created
+					}
+				} else if let existing = roots[name] {
+					next = existing
+				} else {
+					let orig = originalParts ?? file.original.split(separator: "/")
+					originalParts = orig
+					let created = Builder(name: name, path: path, original: orig.prefix(depth + 1).joined(separator: "/"))
+					roots[name] = created
+					next = created
+				}
+				next.files.append(file)
+				current = next
+			}
+		}
+		return roots.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map { $0.build() }
 	}
 }
 private struct FileTree: View {
