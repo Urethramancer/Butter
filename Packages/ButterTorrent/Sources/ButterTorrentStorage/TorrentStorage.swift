@@ -303,6 +303,7 @@ final class StorageState: @unchecked Sendable {
 		defer { writeProfile?.enter(previous) }
 		do {
 			// Flush payload before publishing any progress record.
+			var syncedParents: Set<String> = []
 			for index in pendingFlush.sorted() {
 				let (directory, path) = location(index)
 				if let inspected = try directory.inspect(path) {
@@ -312,7 +313,15 @@ final class StorageState: @unchecked Sendable {
 						let file = try directory.openFile(path); defer { close(file) }
 						try directory.sync(file)
 					}
-					try directory.parent(path) { parent, _ in try directory.sync(parent) }
+					let parentKey: String
+					if let slash = path.lastIndex(of: "/") {
+						parentKey = "\(directory.fd):\(path[..<slash])"
+					} else {
+						parentKey = "\(directory.fd):"
+					}
+					if syncedParents.insert(parentKey).inserted {
+						try directory.parent(path) { parent, _ in try directory.sync(parent) }
+					}
 					event(.payloadFlushed(index))
 				}
 			}
@@ -388,14 +397,29 @@ final class StorageState: @unchecked Sendable {
 		try writeOperations([StorageWrite(piece: piece, offset: offset, data: data)], maximumBytes: 1_048_576, maximumCount: 1, check: check)
 	}
 
-	func verify(piece: Int, profileKind: StorageSynchronousProfile.Kind = .verification, check: () throws -> Void) throws -> Bool {
+	func verify(piece: Int, writtenScratchRange: Range<Int>? = nil, profileKind: StorageSynchronousProfile.Kind = .verification, check: () throws -> Void) throws -> Bool {
 		let profile = beginVerificationProfile(profileKind); defer { finishVerificationProfile(profile) }
 		try ready()
-		_ = try layout.length(of: piece)
+		let length = try layout.length(of: piece)
+		let generationBefore = integrityGeneration
 		let before = try observe(piece: piece)
 		try prepareVerification(of: piece)
 		let wasVerified = record.contains(piece); record.set(piece, false)
-		let valid = try checkedPiece(piece, before: before, check: check).valid
+		let valid: Bool
+		if let range = writtenScratchRange,
+			integrityGeneration == generationBefore,
+			before.allSatisfy({ $0.stamp != nil }),
+			range.count == length,
+			range.upperBound <= scratchBuffer.count,
+			let base = scratchBuffer.baseAddress {
+			let expected = merkle.expected(piece)
+			if merkle.index.enabled && expected == nil { throw StorageFailure.missingHashes }
+			try check()
+			let result = try digestPieceBuffer(piece, bytes: UnsafeRawBufferPointer(start: base.advanced(by: range.lowerBound), count: range.count))
+			valid = result.legacyValid && result.root == expected
+		} else {
+			valid = try checkedPiece(piece, before: before, check: check).valid
+		}
 		if valid { try requireFlush(piece: piece) }
 		record.set(piece, valid)
 		finishVerificationAttempt(piece)
@@ -438,6 +462,45 @@ final class StorageState: @unchecked Sendable {
 		let result = try digestPiece(piece, range: range, openFiles: reusable, check: check)
 		guard try observe(piece: piece) == before else { throw StorageFailure.invalid("payload changed during verification") }
 		return (result.legacyValid && result.root == expected, result.bytes)
+	}
+	private func digestPieceBuffer(_ piece: Int, bytes: UnsafeRawBufferPointer) throws -> (legacyValid: Bool, root: Data?) {
+		let hashes = legacyPieceHashes
+		let mapping = merkle.index.pieces[piece]
+		StorageDiagnostics.count(.bytesHashed, bytes.count)
+		let legacyValid: Bool
+		if let hashes {
+			StorageDiagnostics.count(.sha1Bytes, bytes.count)
+			var hash = Insecure.SHA1()
+			hash.update(bufferPointer: bytes)
+			let digest = hash.finalize()
+			legacyValid = digest.withUnsafeBytes { computed in
+				hashes.withUnsafeBytes { expected in
+					memcmp(computed.baseAddress!, expected.baseAddress!.advanced(by: piece * 20), 20) == 0
+				}
+			}
+		} else {
+			legacyValid = true
+		}
+		let root: Data?
+		if let mapping, let file = merkle.index.files[mapping.root] {
+			merkleLeaves.removeAll(keepingCapacity: true)
+			let targetBytes = (1 << file.base) * 32
+			if merkleLeaves.capacity < targetBytes { merkleLeaves.reserveCapacity(targetBytes) }
+			var leafCount = 0
+			let limit = min(bytes.count, mapping.length)
+			for block in stride(from: 0, to: limit, by: 16384) {
+				let end = min(block + 16384, mapping.length)
+				let slice = UnsafeRawBufferPointer(rebasing: bytes[block..<end])
+				let digest = SHA256.hash(data: slice)
+				digest.withUnsafeBytes { merkleLeaves.append(contentsOf: $0) }
+				leafCount += 1
+				StorageDiagnostics.count(.sha256Bytes, end - block)
+			}
+			root = try MerkleMath.root(flatLeaves: &merkleLeaves, leafCount: leafCount, paddedCount: 1 << file.base)
+		} else {
+			root = nil
+		}
+		return (legacyValid, root)
 	}
 	func digestPiece(_ piece: Int, range: Range<Int>? = nil, overlay: [Int: (StorageDirectory, String)] = [:], openFiles: [Int: Int32] = [:], check: () throws -> Void) throws -> (legacyValid: Bool, root: Data?, bytes: Data) {
 		let length = try layout.length(of: piece)

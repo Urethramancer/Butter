@@ -4,10 +4,10 @@ import Foundation
 public enum StorageCheckpointPolicy: Sendable {
 	case immediate
 	case batched(interval: TimeInterval, bytes: Int64)
-	public static let managed = StorageCheckpointPolicy.batched(interval: 1, bytes: 16 * 1_048_576)
+	public static let managed = StorageCheckpointPolicy.batched(interval: 1, bytes: 64 * 1_048_576)
 	func validate() throws {
 		if case .batched(let interval, let bytes) = self {
-			guard interval.isFinite, interval > 0, interval <= 3600, (1...16_777_216).contains(bytes) else { throw StorageFailure.invalid("checkpoint policy") }
+			guard interval.isFinite, interval > 0, interval <= 3600, (1...134_217_728).contains(bytes) else { throw StorageFailure.invalid("checkpoint policy") }
 		}
 	}
 }

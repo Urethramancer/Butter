@@ -8,7 +8,7 @@ extension StorageState {
 		var bytes: Range<Int>
 	}
 	// Validation and durable invalidation have completed before allocating this buffer.
-	func writeContiguousRanges(_ writes: [StorageWrite], segments: [[StorageLayout.Segment]], check: () throws -> Void) throws {
+	@discardableResult func writeContiguousRanges(_ writes: [StorageWrite], segments: [[StorageLayout.Segment]], verifiedPiece: Int? = nil, check: () throws -> Void) throws -> Range<Int>? {
 		let profile = writeProfile
 		profile?.enter(.packing)
 		let sorted = writes.indices.sorted {
@@ -23,9 +23,20 @@ extension StorageState {
 		let totalBytes = writes.reduce(0) { $0 + $1.data.count }
 		let target = self.scratch(minimumBytes: totalBytes)
 		var ranges: [WriteRange] = [], cursor = 0
+		var pieceStartCursor = -1, pieceCovered = 0, pieceContiguous = !overlaps && verifiedPiece != nil
 		for index in indices {
 			let write = writes[index], parts = segments[index]
 			try check()
+			if pieceContiguous, write.piece == verifiedPiece {
+				if pieceStartCursor < 0 {
+					if write.offset == 0 { pieceStartCursor = cursor; pieceCovered = write.data.count }
+					else { pieceContiguous = false }
+				} else if write.offset == pieceCovered {
+					pieceCovered += write.data.count
+				} else {
+					pieceContiguous = false
+				}
+			}
 			if !write.data.isEmpty {
 				write.data.withUnsafeBytes { source in
 					target.baseAddress!.advanced(by: cursor).copyMemory(from: source.baseAddress!, byteCount: source.count)
@@ -90,5 +101,10 @@ extension StorageState {
 			closeOpenWriteFiles(profile: profile)
 			throw error
 		}
+		if pieceContiguous, let verifiedPiece, pieceStartCursor >= 0,
+			pieceCovered == (try layout.length(of: verifiedPiece)) {
+			return pieceStartCursor..<(pieceStartCursor + pieceCovered)
+		}
+		return nil
 	}
 }
