@@ -14,14 +14,33 @@ struct StorageFileObservation: Equatable {
 
 extension StorageState {
 	func observe(piece: Int) throws -> [StorageFileObservation] {
-		let scan = StorageStampScan()
-		let observations = try layout.files(touchingPiece: piece).compactMap { index -> StorageFileObservation? in
-			guard !layout.files[index].pad, layout.files[index].size > 0 else { return nil }
-			let (directory, path) = location(index)
-			return StorageFileObservation(index: index, stamp: try scan.inspect(path, in: directory))
+		let range = try layout.files(touchingPiece: piece)
+		var singleFile = -1
+		var multiple = false
+		for index in range {
+			guard !layout.files[index].pad, layout.files[index].size > 0 else { continue }
+			if singleFile < 0 { singleFile = index } else { multiple = true; break }
 		}
-		for observation in observations { try reconcileFile(observation.index, stamp: observation.stamp) }
-		return observations.map { StorageFileObservation(index: $0.index, stamp: $0.stamp, generation: fileGenerations[$0.index]) }
+		if !multiple {
+			guard singleFile >= 0 else { return [] }
+			let (directory, path) = location(singleFile)
+			let stamp = try directory.inspect(path)
+			try reconcileFile(singleFile, stamp: stamp)
+			return [StorageFileObservation(index: singleFile, stamp: stamp, generation: fileGenerations[singleFile])]
+		}
+		let scan = StorageStampScan()
+		var observations: [StorageFileObservation] = []
+		observations.reserveCapacity(range.count)
+		for index in range {
+			guard !layout.files[index].pad, layout.files[index].size > 0 else { continue }
+			let (directory, path) = location(index)
+			observations.append(StorageFileObservation(index: index, stamp: try scan.inspect(path, in: directory)))
+		}
+		for i in observations.indices {
+			try reconcileFile(observations[i].index, stamp: observations[i].stamp)
+			observations[i].generation = fileGenerations[observations[i].index]
+		}
+		return observations
 	}
 	func reconcileFile(_ index: Int, stamp: FileStamp?, external: Bool = true) throws {
 		guard stamp != record.stamps[index] else { return }

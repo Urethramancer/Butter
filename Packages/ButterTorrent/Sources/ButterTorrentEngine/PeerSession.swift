@@ -346,17 +346,14 @@ final class PeerSession: @unchecked Sendable {
 				} catch { if error is CancellationError { outcome = "cancelled" }; throw error }
 			}
 			do {
-				// Consume already available bytes through bounded decoder feeds.
-				for offset in stride(from: bytes.startIndex, to: bytes.endIndex, by: 65536) {
-					try Task.checkCancellation()
-					try decoder.feed(bytes[offset..<min(offset + 65536, bytes.endIndex)])
-					if !ready {
-						guard let handshake = try decoder.handshake() else { continue }
-						do {
-							let started = cycle?.tick(); defer { cycle?.end(.controlDispatch, since: started) }
-							let features = try await engine.handshaken(id, handshake: handshake); decoder.negotiate(features); ready = true
-						}
-					}
+				// Consume already available bytes in one zero-copy feed.
+				try Task.checkCancellation()
+				try decoder.feedStream(bytes, maximumInput: maximum)
+				if !ready, let handshake = try decoder.handshake() {
+					let started = cycle?.tick(); defer { cycle?.end(.controlDispatch, since: started) }
+					let features = try await engine.handshaken(id, handshake: handshake); decoder.negotiate(features); ready = true
+				}
+				if ready {
 					while let message = try decoder.nextBorrowed() {
 						try Task.checkCancellation()
 						switch message {
@@ -381,9 +378,9 @@ final class PeerSession: @unchecked Sendable {
 							try await engine.received(id, message: message)
 						}
 						frames += 1
-						if frames % 128 == 0 {
-							try await flushBlocks(.yield)
+						if frames >= 128 && firstBlock == nil {
 							try await flushRequests()
+							frames = 0
 							let started = cycle?.tick(); await Task.yield(); cycle?.end(.schedulerYield, since: started)
 						}
 					}
@@ -397,6 +394,10 @@ final class PeerSession: @unchecked Sendable {
 			// Flush a short batch before the next network wait; never wait to fill it.
 			do { try await flushBlocks(.readEnd); try await flushRequests(); cycleOutcome = "succeeded" }
 			catch { cycleOutcome = error is CancellationError ? "cancelled" : "failed"; throw error }
+			if frames >= 128 {
+				frames = 0
+				let started = cycle?.tick(); await Task.yield(); cycle?.end(.schedulerYield, since: started)
+			}
 			if let waitStart, let waitEnd, let limit = window.record(start: waitStart, end: waitEnd, payload: readPayload) {
 				await engine.observeReadWindow(id, proposed: limit)
 			}

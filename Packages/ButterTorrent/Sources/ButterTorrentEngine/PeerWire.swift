@@ -129,9 +129,15 @@ public struct PeerWireDecoder: Sendable {
 	public init() {}
 	public mutating func negotiate(_ features: PeerFeatures) { self.features = features }
 	public mutating func feed(_ data: Data) throws {
+		try feedBounded(data, maximumInput: 65_536)
+	}
+	mutating func feedStream(_ data: Data, maximumInput: Int) throws {
+		try feedBounded(data, maximumInput: maximumInput)
+	}
+	private mutating func feedBounded(_ data: Data, maximumInput: Int) throws {
 		// Retain one maximum frame, including its four-byte prefix, plus one read.
 		let remaining = bytes.count - offset
-		guard data.count <= 65_536, remaining <= 131_076 - data.count else { throw PeerFailure.limit("wire buffer") }
+		guard data.count <= maximumInput, remaining <= maximumInput + 65_540 - data.count else { throw PeerFailure.limit("wire buffer") }
 		if remaining == 0 {
 			bytes = data
 			offset = 0

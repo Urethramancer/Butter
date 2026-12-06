@@ -134,6 +134,22 @@ final class StorageDirectory: @unchecked Sendable {
 			guard StorageLayout.validComponent(path) else { throw StorageFailure.invalid("relative file path") }
 			return try body(fd, path)
 		}
+		// Fast path for two-component relative paths ("dir/file") without allocating [String].
+		if path.utf8.count <= 4096, !path.hasPrefix("/"), let slash = path.firstIndex(of: "/") {
+			let nextIndex = path.index(after: slash)
+			let dir = path[..<slash]
+			let leaf = path[nextIndex...]
+			if !dir.utf8.contains(47), !leaf.utf8.contains(47),
+				StorageLayout.validComponent(dir), StorageLayout.validComponent(leaf) {
+				let dirName = String(dir)
+				if create, mkdirat(fd, dirName, 0o700) == 0 { try sync(fd) }
+				let next = openat(fd, dirName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+				StorageDiagnostics.opened(.directoryOpens)
+				guard next >= 0 else { throw diskError("Cannot open managed directory") }
+				defer { close(next) }
+				return try body(next, String(leaf))
+			}
+		}
 		let parts = try StorageLayout.components(path)
 		if parts.count == 1 { return try body(fd, parts[0]) }
 		var directory = fd
