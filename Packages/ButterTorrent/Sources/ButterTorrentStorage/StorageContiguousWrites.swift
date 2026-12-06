@@ -21,25 +21,23 @@ extension StorageState {
 		if overlaps { profile?.count("overlapJobs") }
 		let indices = overlaps ? Array(writes.indices) : sorted
 		let totalBytes = writes.reduce(0) { $0 + $1.data.count }
-		let raw = totalBytes > 0 ? malloc(totalBytes) : nil
-		if totalBytes > 0, raw == nil { throw diskError("Cannot allocate write buffer", code: ENOMEM) }
-		var buffer = raw.map { Data(bytesNoCopy: $0, count: totalBytes, deallocator: .free) } ?? Data()
+		let target = self.scratch(minimumBytes: totalBytes)
 		var ranges: [WriteRange] = [], cursor = 0
-		try buffer.withUnsafeMutableBytes { target in
-			for index in indices {
-				let write = writes[index], parts = segments[index]
-				try check()
+		for index in indices {
+			let write = writes[index], parts = segments[index]
+			try check()
+			if !write.data.isEmpty {
 				write.data.withUnsafeBytes { source in
 					target.baseAddress!.advanced(by: cursor).copyMemory(from: source.baseAddress!, byteCount: source.count)
 				}
-				for segment in parts {
-					if !segment.padding {
-						if let last = ranges.last, last.file == segment.file, last.offset + Int64(last.bytes.count) == segment.offset, last.bytes.upperBound == cursor {
-							ranges[ranges.count - 1].bytes = last.bytes.lowerBound..<(cursor + segment.count)
-						} else { ranges.append(WriteRange(file: segment.file, offset: segment.offset, bytes: cursor..<(cursor + segment.count))) }
-					}
-					cursor += segment.count
+			}
+			for segment in parts {
+				if !segment.padding {
+					if let last = ranges.last, last.file == segment.file, last.offset + Int64(last.bytes.count) == segment.offset, last.bytes.upperBound == cursor {
+						ranges[ranges.count - 1].bytes = last.bytes.lowerBound..<(cursor + segment.count)
+					} else { ranges.append(WriteRange(file: segment.file, offset: segment.offset, bytes: cursor..<(cursor + segment.count))) }
 				}
+				cursor += segment.count
 			}
 		}
 		StorageDiagnostics.count(.contiguousWriteRanges, ranges.count)
@@ -68,7 +66,8 @@ extension StorageState {
 				file = openedFile; freshStamp = openedStamp; files[range.file] = (openedFile, openedStamp); order.append(range.file)
 			}
 			pendingFlush.insert(range.file)
-			try StorageDirectory.write(buffer[range.bytes], to: file, offset: range.offset, maximumChunk: 1_048_576, profile: profile) {
+			let slice = UnsafeRawBufferPointer(start: target.baseAddress?.advanced(by: range.bytes.lowerBound), count: range.bytes.count)
+			try StorageDirectory.write(slice, to: file, offset: range.offset, maximumChunk: 1_048_576, profile: profile) {
 				// Refresh path, identity, link and permission observations on every retry.
 				try check()
 				let opened: FileStamp

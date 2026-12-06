@@ -69,7 +69,7 @@ public actor TorrentStorage {
 		do { try await worker.run { [state] _ in
 			if state.closed { return }
 			guard !state.hasJournal else { throw StorageFailure.recoveryRequired("a filesystem operation is pending") }
-			try state.save(); state.closed = true; state.coordinator.release(state.owner); state.lease.release()
+			try state.save(); state.closed = true; state.releaseScratch(); state.coordinator.release(state.owner); state.lease.release()
 		}; shutdownCompleted = true } catch { closing = shutdownCompleted; throw error }
 	}
 	deinit { checkpointTimer?.cancel() }
@@ -107,6 +107,8 @@ final class StorageState: @unchecked Sendable {
 	var integrityGeneration: UInt64 = 0
 	var pendingVerifiedBytes: Int64 = 0
 	var pendingSince: TimeInterval?
+	private var scratchBuffer = UnsafeMutableRawBufferPointer(start: nil, count: 0)
+	private var merkleLeaves: [UInt8] = []
 	let checkpointFailures = StorageCheckpointFailures()
 	var checkpointError: (any Error)? {
 		get { checkpointFailures.error }
@@ -184,7 +186,23 @@ final class StorageState: @unchecked Sendable {
 			}
 		} catch { coordinator.release(owner); throw error }
 	}
-	deinit { coordinator.release(owner) }
+	deinit { releaseScratch(); coordinator.release(owner) }
+	func scratch(minimumBytes: Int) -> UnsafeMutableRawBufferPointer {
+		guard minimumBytes > 0 else { return UnsafeMutableRawBufferPointer(start: nil, count: 0) }
+		if scratchBuffer.count < minimumBytes {
+			if scratchBuffer.baseAddress != nil { scratchBuffer.deallocate() }
+			let target = max(minimumBytes, min(1_048_576, scratchBuffer.count * 2))
+			scratchBuffer = UnsafeMutableRawBufferPointer.allocate(byteCount: target, alignment: 16)
+		}
+		return UnsafeMutableRawBufferPointer(start: scratchBuffer.baseAddress, count: minimumBytes)
+	}
+	func releaseScratch() {
+		if scratchBuffer.baseAddress != nil {
+			scratchBuffer.deallocate()
+			scratchBuffer = UnsafeMutableRawBufferPointer(start: nil, count: 0)
+		}
+		merkleLeaves.removeAll(keepingCapacity: false)
+	}
 	func claim(extra: [URL] = []) throws {
 		let paths = record.paths.indices.filter { !layout.files[$0].pad }.map { location($0).0.url.appendingPathComponent(location($0).1) }
 		try coordinator.claim(owner, paths: [state.url] + paths + extra)
@@ -376,11 +394,15 @@ final class StorageState: @unchecked Sendable {
 		let hashes = legacyPieceHashes
 		let mapping = merkle.index.pieces[piece]
 		var hash: Insecure.SHA1? = hashes == nil ? nil : Insecure.SHA1()
-		var offset = 0, result = Data(), leaves: [Data] = []
+		var offset = 0, result = Data(), leafCount = 0
 		if let range { result.reserveCapacity(range.count) }
+		if let mapping, let file = merkle.index.files[mapping.root] {
+			merkleLeaves.removeAll(keepingCapacity: true)
+			let targetBytes = (1 << file.base) * 32
+			if merkleLeaves.capacity < targetBytes { merkleLeaves.reserveCapacity(targetBytes) }
+		}
 		let chunkCapacity = min(1_048_576, max(1, length))
-		let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: chunkCapacity, alignment: 16)
-		defer { scratch.deallocate() }
+		let scratch = self.scratch(minimumBytes: chunkCapacity)
 		var openIndex = -1
 		var openDescriptor: Int32 = -1
 		var ownsOpenDescriptor = false
@@ -421,7 +443,9 @@ final class StorageState: @unchecked Sendable {
 				for block in stride(from: offset, to: limit, by: 16384) {
 					let end = min(block + 16384, mapping.length)
 					let slice = UnsafeRawBufferPointer(rebasing: chunk[(block - offset)..<(end - offset)])
-					leaves.append(Data(SHA256.hash(data: slice)))
+					let digest = SHA256.hash(data: slice)
+					digest.withUnsafeBytes { merkleLeaves.append(contentsOf: $0) }
+					leafCount += 1
 					StorageDiagnostics.count(.sha256Bytes, end - block)
 				}
 			}
@@ -434,12 +458,17 @@ final class StorageState: @unchecked Sendable {
 			offset += count
 		}
 		let valid: Bool
-		if let hashes, let hash { valid = Data(hash.finalize()) == hashes[(piece * 20)..<(piece * 20 + 20)] }
-		else { valid = hashes == nil }
+		if let hashes, let hash {
+			let digest = hash.finalize()
+			valid = digest.withUnsafeBytes { computed in
+				hashes.withUnsafeBytes { expected in
+					memcmp(computed.baseAddress!, expected.baseAddress!.advanced(by: piece * 20), 20) == 0
+				}
+			}
+		} else { valid = hashes == nil }
 		var root: Data?
 		if let mapping, let file = merkle.index.files[mapping.root] {
-			leaves += Array(repeating: Data(repeating: 0, count: 32), count: (1 << file.base) - leaves.count)
-			root = try MerkleMath.root(leaves)
+			root = try MerkleMath.root(flatLeaves: &merkleLeaves, leafCount: leafCount, paddedCount: 1 << file.base)
 		}
 		event(.pieceHashed(piece))
 		return (valid, root, result)

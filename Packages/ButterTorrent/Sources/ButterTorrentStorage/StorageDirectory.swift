@@ -211,21 +211,25 @@ final class StorageDirectory: @unchecked Sendable {
 	}
 	static func write(_ data: Data, to file: Int32, offset: Int64, maximumChunk: Int = 65536, profile: StorageWriteProfile? = nil, check: () throws -> Void) throws {
 		try data.withUnsafeBytes { bytes in
-			var written = 0
-			while written < bytes.count {
-				profile?.enter(.prewriteChecks)
-				try check()
-				let requested = min(maximumChunk, bytes.count - written)
-				profile?.count("syscallAttempts"); profile?.histogram("syscallBytes", requested)
-				profile?.enter(.payloadSyscall)
-				let count = pwrite(file, bytes.baseAddress!.advanced(by: written), requested, off_t(offset) + off_t(written))
-				profile?.enter(.prewriteChecks)
-				if count < 0, errno == EINTR { profile?.count("syscallRetries"); continue }
-				guard count > 0 else { throw diskError("Cannot write file") }; written += count
-				profile?.count("physicalBytes", count)
-				if count < requested { profile?.count("shortWrites") }
-				StorageDiagnostics.io(read: false, bytes: count)
-			}
+			try write(bytes, to: file, offset: offset, maximumChunk: maximumChunk, profile: profile, check: check)
+		}
+	}
+	static func write(_ bytes: UnsafeRawBufferPointer, to file: Int32, offset: Int64, maximumChunk: Int = 65536, profile: StorageWriteProfile? = nil, check: () throws -> Void) throws {
+		guard let base = bytes.baseAddress, !bytes.isEmpty else { return }
+		var written = 0
+		while written < bytes.count {
+			profile?.enter(.prewriteChecks)
+			try check()
+			let requested = min(maximumChunk, bytes.count - written)
+			profile?.count("syscallAttempts"); profile?.histogram("syscallBytes", requested)
+			profile?.enter(.payloadSyscall)
+			let count = pwrite(file, base.advanced(by: written), requested, off_t(offset) + off_t(written))
+			profile?.enter(.prewriteChecks)
+			if count < 0, errno == EINTR { profile?.count("syscallRetries"); continue }
+			guard count > 0 else { throw diskError("Cannot write file") }; written += count
+			profile?.count("physicalBytes", count)
+			if count < requested { profile?.count("shortWrites") }
+			StorageDiagnostics.io(read: false, bytes: count)
 		}
 	}
 	func sync(_ file: Int32) throws { guard fsync(file) == 0 else { throw diskError("Cannot flush file") } }

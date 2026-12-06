@@ -22,6 +22,30 @@ public enum MerkleMath {
 		var row = hashes + Array(repeating: zero, count: power2(hashes.count) - hashes.count)
 		while row.count > 1 { row = stride(from: 0, to: row.count, by: 2).map { parent(row[$0], row[$0 + 1]) } }; return row[0]
 	}
+	public static func root(flatLeaves: inout [UInt8], leafCount: Int, paddedCount: Int) throws -> Data {
+		guard leafCount > 0, paddedCount >= leafCount, paddedCount <= 1_048_576,
+			paddedCount.nonzeroBitCount == 1, flatLeaves.count >= leafCount * 32 else { throw MetadataError.invalid("Merkle leaves") }
+		let totalBytes = paddedCount * 32
+		if flatLeaves.count < totalBytes {
+			flatLeaves.append(contentsOf: repeatElement(UInt8(0), count: totalBytes - flatLeaves.count))
+		}
+		var count = paddedCount
+		flatLeaves.withUnsafeMutableBytes { raw in
+			let base = raw.baseAddress!
+			while count > 1 {
+				let pairs = count / 2
+				for index in 0..<pairs {
+					let pair = UnsafeRawBufferPointer(start: base.advanced(by: index * 64), count: 64)
+					let digest = SHA256.hash(data: pair)
+					digest.withUnsafeBytes { bytes in
+						base.advanced(by: index * 32).copyMemory(from: bytes.baseAddress!, byteCount: 32)
+					}
+				}
+				count = pairs
+			}
+		}
+		return Data(flatLeaves[0..<32])
+	}
 }
 
 /// MerkleIndex binds file/piece geometry to the roots inside the authenticated info dictionary.
