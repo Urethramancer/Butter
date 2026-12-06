@@ -1,22 +1,57 @@
 import Foundation
 @preconcurrency import Network
+import os
 import Security
+
+private final class SingleWaiter<Value: Sendable>: @unchecked Sendable {
+	private struct State {
+		var result: Result<Value, Error>?
+		var continuation: CheckedContinuation<Value, Error>?
+	}
+	private let state = OSAllocatedUnfairLock(initialState: State())
+	@discardableResult func resolveOnce(_ result: Result<Value, Error>) -> Bool {
+		let outcome = state.withLock { state -> (Bool, CheckedContinuation<Value, Error>?) in
+			guard state.result == nil else { return (false, nil) }
+			state.result = result
+			let continuation = state.continuation
+			state.continuation = nil
+			return (true, continuation)
+		}
+		outcome.1?.resume(with: result)
+		return outcome.0
+	}
+	func value() async throws -> Value {
+		try await withTaskCancellationHandler {
+			try await withCheckedThrowingContinuation { continuation in
+				let resolved = state.withLock { state -> Result<Value, Error>? in
+					if let result = state.result { return result }
+					state.continuation = continuation
+					return nil
+				}
+				if let resolved { continuation.resume(with: resolved) }
+			}
+		} onCancel: { self.resolveOnce(.failure(CancellationError())) }
+	}
+}
 
 /// TCPStream is a bounded Network-framework stream. Cancelling I/O closes the stream.
 public final class TCPStream: @unchecked Sendable {
+	private struct State {
+		var closed: Error?
+		var reading = false
+		var writing = false
+		var eof = false
+		var ready = false
+		var readCancel: (@Sendable (Error) -> Void)?
+		var writeCancel: (@Sendable (Error) -> Void)?
+	}
 	private let connection: NWConnection
 	private let queue = DispatchQueue(label: "Butter.TCP")
-	private let lock = NSLock()
+	private let state = OSAllocatedUnfairLock(initialState: State())
 	private let deadlines: ConnectionDeadlines
 	private let onClose: @Sendable () -> Void
-	private var closed: Error?
-	private var reading = false
-	private var writing = false
-	private var eof = false
-	private var ready = false
-	private var callbacks: [UUID: @Sendable (Error) -> Void] = [:]
-	private let opened = NetworkWaiter<Void>()
-	public var isClosed: Bool { lock.withLock { closed != nil } }
+	private let opened = SingleWaiter<Void>()
+	public var isClosed: Bool { state.withLock { $0.closed != nil } }
 	public var remoteEndpoint: NetworkEndpoint? {
 		guard case .hostPort(let host, let port) = connection.endpoint else { return nil }
 		return try? NetworkEndpoint(String(describing: host), port: port.rawValue)
@@ -26,7 +61,7 @@ public final class TCPStream: @unchecked Sendable {
 		connection.stateUpdateHandler = { [weak self] state in
 			guard let self else { return }
 			switch state {
-			case .ready: self.lock.withLock { self.ready = true }; self.opened.resolve(.success(()))
+			case .ready: self.state.withLock { $0.ready = true }; self.opened.resolveOnce(.success(()))
 			case .failed(let error): self.close(error)
 			case .waiting(let error): self.close(error)
 			case .cancelled: self.close()
@@ -63,11 +98,10 @@ public final class TCPStream: @unchecked Sendable {
 		return stream
 	}
 	private func start(timeout: TimeInterval) async throws {
-		let id = UUID()
-		defer { deadlines.remove(id) }
+		defer { deadlines.remove(slot: .open) }
 		do {
-			try deadlines.insert(id, timeout: timeout) { [weak self, opened] error in
-				if opened.resolve(.failure(error)) { self?.close(error) }
+			try deadlines.insert(slot: .open, timeout: timeout) { [weak self, opened] error in
+				if opened.resolveOnce(.failure(error)) { self?.close(error) }
 			}
 			connection.start(queue: queue)
 			try await opened.value()
@@ -77,28 +111,28 @@ public final class TCPStream: @unchecked Sendable {
 	public func read(maximumBytes: Int = 65_536, timeout: TimeInterval = 30) async throws -> Data {
 		try Task.checkCancellation()
 		guard (1...1_048_576).contains(maximumBytes) else { throw NetworkFailure.invalid("TCP read size") }
-		let id = UUID(), waiter = NetworkWaiter<Data>()
-		let ended = try lock.withLock {
-			if let closed { throw closed }
-			guard ready, !reading else { throw NetworkFailure.busy }
-			if eof { return true }
-			reading = true; callbacks[id] = { waiter.resolve(.failure($0)) }
+		let waiter = SingleWaiter<Data>()
+		let ended = try state.withLock { state -> Bool in
+			if let closed = state.closed { throw closed }
+			guard state.ready, !state.reading else { throw NetworkFailure.busy }
+			if state.eof { return true }
+			state.reading = true; state.readCancel = { waiter.resolveOnce(.failure($0)) }
 			return false
 		}
 		if ended { return Data() }
-		defer { deadlines.remove(id) }
+		defer { deadlines.remove(slot: .read) }
 		do {
-			try deadlines.insert(id, timeout: timeout) { [weak self] error in
-				if waiter.resolve(.failure(error)) { self?.close(error) }
+			try deadlines.insert(slot: .read, timeout: timeout) { [weak self] error in
+				if waiter.resolveOnce(.failure(error)) { self?.close(error) }
 			}
 		} catch { close(error); throw error }
 		connection.receive(minimumIncompleteLength: 1, maximumLength: maximumBytes) { [weak self] data, _, complete, error in
 			guard let self else { return }
-			self.lock.withLock { self.reading = false; self.eof = complete; self.callbacks[id] = nil }
-			if let error { waiter.resolve(.failure(error)); self.close(error) }
-			else if let data, !data.isEmpty { waiter.resolve(.success(data)) }
-			else if complete { waiter.resolve(.success(Data())) }
-			else { waiter.resolve(.failure(NetworkFailure.invalid("empty TCP receive"))); self.close() }
+			self.state.withLock { $0.reading = false; $0.eof = complete; $0.readCancel = nil }
+			if let error { waiter.resolveOnce(.failure(error)); self.close(error) }
+			else if let data, !data.isEmpty { waiter.resolveOnce(.success(data)) }
+			else if complete { waiter.resolveOnce(.success(Data())) }
+			else { waiter.resolveOnce(.failure(NetworkFailure.invalid("empty TCP receive"))); self.close() }
 		}
 		do { return try await waiter.value() }
 		catch { close(error); throw error }
@@ -106,38 +140,40 @@ public final class TCPStream: @unchecked Sendable {
 	public func write(_ data: Data, timeout: TimeInterval = 30) async throws {
 		try Task.checkCancellation()
 		guard !data.isEmpty, data.count <= 1_048_576 else { throw NetworkFailure.invalid("TCP write size") }
-		let id = UUID(), waiter = NetworkWaiter<Void>()
-		try lock.withLock {
-			if let closed { throw closed }
-			guard ready, !writing else { throw NetworkFailure.busy }
-			writing = true; callbacks[id] = { waiter.resolve(.failure($0)) }
+		let waiter = SingleWaiter<Void>()
+		try state.withLock { state in
+			if let closed = state.closed { throw closed }
+			guard state.ready, !state.writing else { throw NetworkFailure.busy }
+			state.writing = true; state.writeCancel = { waiter.resolveOnce(.failure($0)) }
 		}
-		defer { deadlines.remove(id) }
+		defer { deadlines.remove(slot: .write) }
 		do {
-			try deadlines.insert(id, timeout: timeout) { [weak self] error in
-				if waiter.resolve(.failure(error)) { self?.close(error) }
+			try deadlines.insert(slot: .write, timeout: timeout) { [weak self] error in
+				if waiter.resolveOnce(.failure(error)) { self?.close(error) }
 			}
 		} catch { close(error); throw error }
 		connection.send(content: data, completion: .contentProcessed { [weak self] error in
 			guard let self else { return }
-			self.lock.withLock { self.writing = false; self.callbacks[id] = nil }
-			if let error { waiter.resolve(.failure(error)); self.close(error) }
-			else { waiter.resolve(.success(())) }
+			self.state.withLock { $0.writing = false; $0.writeCancel = nil }
+			if let error { waiter.resolveOnce(.failure(error)); self.close(error) }
+			else { waiter.resolveOnce(.success(())) }
 		})
 		do { try await waiter.value() }
 		catch { close(error); throw error }
 	}
 	public func close() { close(NetworkFailure.closed) }
 	private func close(_ error: Error) {
-		let pending = lock.withLock { () -> [@Sendable (Error) -> Void]? in
-			guard closed == nil else { return nil }
-			closed = error
-			let pending = Array(callbacks.values); callbacks.removeAll()
-			return pending
+		let pending = state.withLock { state -> (Bool, (@Sendable (Error) -> Void)?, (@Sendable (Error) -> Void)?) in
+			guard state.closed == nil else { return (false, nil, nil) }
+			state.closed = error
+			let readCancel = state.readCancel; state.readCancel = nil
+			let writeCancel = state.writeCancel; state.writeCancel = nil
+			return (true, readCancel, writeCancel)
 		}
-		guard let pending else { return }
-		opened.resolve(.failure(error)); deadlines.close(error); connection.cancel()
-		for callback in pending { callback(error) }
+		guard pending.0 else { return }
+		opened.resolveOnce(.failure(error)); deadlines.close(error); connection.cancel()
+		pending.1?(error)
+		pending.2?(error)
 		onClose()
 	}
 	deinit { deadlines.close(NetworkFailure.closed); connection.cancel() }
