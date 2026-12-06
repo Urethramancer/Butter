@@ -123,6 +123,7 @@ enum PeerBytes {
 public struct PeerWireDecoder: Sendable {
 	private var bytes = Data()
 	private var offset = 0
+	private var shared = false
 	private var handshaken = false
 	private var features = PeerFeatures()
 	public init() {}
@@ -131,29 +132,48 @@ public struct PeerWireDecoder: Sendable {
 		// Retain one maximum frame, including its four-byte prefix, plus one read.
 		let remaining = bytes.count - offset
 		guard data.count <= 65_536, remaining <= 131_076 - data.count else { throw PeerFailure.limit("wire buffer") }
+		if remaining == 0 {
+			bytes = data
+			offset = 0
+			shared = true
+			return
+		}
+		if shared {
+			var combined = Data(capacity: remaining + data.count)
+			let start = bytes.startIndex
+			combined.append(bytes[(start + offset)..<bytes.endIndex])
+			combined.append(data)
+			bytes = combined
+			offset = 0
+			shared = false
+			return
+		}
 		if offset > 0 {
-			if remaining == 0 {
-				bytes.removeAll(keepingCapacity: true)
-			} else {
-				bytes.withUnsafeMutableBytes { raw in
-					if let base = raw.baseAddress { memmove(base, base.advanced(by: offset), remaining) }
-				}
-				bytes.count = remaining
+			bytes.withUnsafeMutableBytes { raw in
+				if let base = raw.baseAddress { memmove(base, base.advanced(by: offset), remaining) }
 			}
+			bytes.count = remaining
 			offset = 0
 		}
 		bytes.append(data)
 	}
 	public mutating func handshake() throws -> PeerHandshake? {
 		guard !handshaken else { throw PeerFailure.invalid("repeated handshake") }
-		if bytes.count > offset, bytes[offset] != 19 { throw PeerFailure.invalid("protocol name length") }
+		let start = bytes.startIndex
+		if bytes.count > offset, bytes[start + offset] != 19 { throw PeerFailure.invalid("protocol name length") }
 		guard bytes.count - offset >= 68 else { return nil }
-		let data = bytes.subdata(in: offset..<(offset + 68))
-		guard data[1..<20] == Data("BitTorrent protocol".utf8) else { throw PeerFailure.invalid("protocol name") }
+		let base = start + offset
+		guard bytes[(base + 1)..<(base + 20)].elementsEqual("BitTorrent protocol".utf8) else { throw PeerFailure.invalid("protocol name") }
 		offset += 68; handshaken = true
-		return try PeerHandshake(infoHash: data.subdata(in: 28..<48), peerID: data.subdata(in: 48..<68), reserved: data.subdata(in: 20..<28))
+		return try PeerHandshake(infoHash: Data(bytes[(base + 28)..<(base + 48)]), peerID: Data(bytes[(base + 48)..<(base + 68)]), reserved: Data(bytes[(base + 20)..<(base + 28)]))
 	}
 	public mutating func next() throws -> PeerMessage? {
+		try decodeNext(copyPiece: true)
+	}
+	mutating func nextBorrowed() throws -> PeerMessage? {
+		try decodeNext(copyPiece: false)
+	}
+	private mutating func decodeNext(copyPiece: Bool) throws -> PeerMessage? {
 		guard handshaken else { throw PeerFailure.invalid("message before handshake") }
 		guard bytes.count - offset >= 4 else { return nil }
 		let size = try PeerBytes.integer(bytes, at: offset)
@@ -162,8 +182,9 @@ public struct PeerWireDecoder: Sendable {
 		offset += 4
 		if size == 0 { return .keepAlive }
 		let base = offset
+		let start = bytes.startIndex
 		offset += size
-		let id = bytes[base]
+		let id = bytes[start + base]
 		switch id {
 		case 0...3:
 			guard size == 1 else { throw PeerFailure.invalid("control message length") }
@@ -176,7 +197,7 @@ public struct PeerWireDecoder: Sendable {
 		case 4:
 			guard size == 5 else { throw PeerFailure.invalid("have length") }; return .have(try PeerBytes.integer(bytes, at: base + 1))
 		case 5:
-			guard size <= 50_001 else { throw PeerFailure.limit("bitfield bytes") }; return .bitfield(bytes.subdata(in: (base + 1)..<(base + size)))
+			guard size <= 50_001 else { throw PeerFailure.limit("bitfield bytes") }; return .bitfield(Data(bytes[(start + base + 1)..<(start + base + size)]))
 		case 6, 8, 16:
 			if id == 16, !features.fast && !features.v2 { throw PeerFailure.invalid("unnegotiated rejection") }
 			guard size == 13 else { throw PeerFailure.invalid("request/cancel length") }
@@ -185,24 +206,26 @@ public struct PeerWireDecoder: Sendable {
 			return id == 6 ? .request(block) : id == 8 ? .cancel(block) : .reject(block)
 		case 7:
 			guard (10...16393).contains(size) else { throw PeerFailure.invalid("piece length") }
-			return .piece(try PeerBytes.integer(bytes, at: base + 1), try PeerBytes.integer(bytes, at: base + 5), bytes.subdata(in: (base + 9)..<(base + size)))
+			let slice = bytes[(start + base + 9)..<(start + base + size)]
+			if !copyPiece { shared = true }
+			return .piece(try PeerBytes.integer(bytes, at: base + 1), try PeerBytes.integer(bytes, at: base + 5), copyPiece ? Data(slice) : slice)
 		case 9:
-			guard features.dht, size == 3 else { throw PeerFailure.invalid("unnegotiated DHT port") }; return .port(Int(bytes[base + 1]) * 256 + Int(bytes[base + 2]))
+			guard features.dht, size == 3 else { throw PeerFailure.invalid("unnegotiated DHT port") }; return .port(Int(bytes[start + base + 1]) * 256 + Int(bytes[start + base + 2]))
 		case 13...17:
 			guard features.fast else { throw PeerFailure.invalid("unnegotiated Fast message") }
 			if id == 14 || id == 15 { guard size == 1 else { throw PeerFailure.invalid("Fast availability length") }; return id == 14 ? .haveAll : .haveNone }
 			guard size == 5 else { throw PeerFailure.invalid("Fast index length") }
 			return id == 13 ? .suggest(try PeerBytes.integer(bytes, at: base + 1)) : .allowedFast(try PeerBytes.integer(bytes, at: base + 1))
 		case 20:
-			guard features.extended, size >= 2 else { throw PeerFailure.invalid("unnegotiated extension") }; return .extended(Int(bytes[base + 1]), bytes.subdata(in: (base + 2)..<(base + size)))
+			guard features.extended, size >= 2 else { throw PeerFailure.invalid("unnegotiated extension") }; return .extended(Int(bytes[start + base + 1]), Data(bytes[(start + base + 2)..<(start + base + size)]))
 		case 21...23:
 			guard features.v2, size >= 49 else { throw PeerFailure.invalid("unnegotiated hash message") }
-			let request = MerkleHashRequest(root: bytes.subdata(in: (base + 1)..<(base + 33)), base: try PeerBytes.integer(bytes, at: base + 33), index: try PeerBytes.integer(bytes, at: base + 37), count: try PeerBytes.integer(bytes, at: base + 41), proofLayers: try PeerBytes.integer(bytes, at: base + 45))
+			let request = MerkleHashRequest(root: Data(bytes[(start + base + 1)..<(start + base + 33)]), base: try PeerBytes.integer(bytes, at: base + 33), index: try PeerBytes.integer(bytes, at: base + 37), count: try PeerBytes.integer(bytes, at: base + 41), proofLayers: try PeerBytes.integer(bytes, at: base + 45))
 			if id == 21 { guard size == 49 else { throw PeerFailure.invalid("hash request length") }; return .hashRequest(request) }
 			if id == 23 { guard size == 49 else { throw PeerFailure.invalid("hash rejection length") }; return .hashReject(request) }
 			guard (2...512).contains(request.count), request.count.nonzeroBitCount == 1, request.proofLayers <= 40,
 				size == 49 + (request.count + request.proofCount) * 32 else { throw PeerFailure.invalid("hash response length") }
-			return .hashes(request, bytes.subdata(in: (base + 49)..<(base + size)))
+			return .hashes(request, Data(bytes[(start + base + 49)..<(start + base + size)]))
 		default: throw PeerFailure.invalid("unnegotiated message ID")
 		}
 	}

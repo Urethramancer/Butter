@@ -357,7 +357,7 @@ final class PeerSession: @unchecked Sendable {
 							let features = try await engine.handshaken(id, handshake: handshake); decoder.negotiate(features); ready = true
 						}
 					}
-					while let message = try decoder.next() {
+					while let message = try decoder.nextBorrowed() {
 						try Task.checkCancellation()
 						switch message {
 						case .piece(let piece, let offset, let bytes):
