@@ -39,11 +39,15 @@ public final class TCPStream: @unchecked Sendable {
 	private struct State {
 		var closed: Error?
 		var reading = false
+		var readGeneration: UInt64 = 0
+		var readResult: Result<Data, Error>?
+		var readContinuation: CheckedContinuation<Data, Error>?
 		var writing = false
+		var writeGeneration: UInt64 = 0
+		var writeResult: Result<Void, Error>?
+		var writeContinuation: CheckedContinuation<Void, Error>?
 		var eof = false
 		var ready = false
-		var readCancel: (@Sendable (Error) -> Void)?
-		var writeCancel: (@Sendable (Error) -> Void)?
 	}
 	private let connection: NWConnection
 	private let queue = DispatchQueue(label: "Butter.TCP")
@@ -108,72 +112,163 @@ public final class TCPStream: @unchecked Sendable {
 		}
 		catch { close(error); throw error }
 	}
+	private func resolveRead(generation: UInt64, result: Result<Data, Error>, complete: Bool = false) -> Bool {
+		let outcome = state.withLock { state -> (Bool, CheckedContinuation<Data, Error>?) in
+			guard state.readGeneration == generation, state.readResult == nil else { return (false, nil) }
+			state.reading = false
+			if complete { state.eof = true }
+			state.readResult = result
+			let continuation = state.readContinuation
+			state.readContinuation = nil
+			return (true, continuation)
+		}
+		outcome.1?.resume(with: result)
+		return outcome.0
+	}
+	private func resolveWrite(generation: UInt64, result: Result<Void, Error>) -> Bool {
+		let outcome = state.withLock { state -> (Bool, CheckedContinuation<Void, Error>?) in
+			guard state.writeGeneration == generation, state.writeResult == nil else { return (false, nil) }
+			state.writing = false
+			state.writeResult = result
+			let continuation = state.writeContinuation
+			state.writeContinuation = nil
+			return (true, continuation)
+		}
+		outcome.1?.resume(with: result)
+		return outcome.0
+	}
 	public func read(maximumBytes: Int = 65_536, timeout: TimeInterval = 30) async throws -> Data {
 		try Task.checkCancellation()
 		guard (1...1_048_576).contains(maximumBytes) else { throw NetworkFailure.invalid("TCP read size") }
-		let waiter = SingleWaiter<Data>()
-		let ended = try state.withLock { state -> Bool in
+		let generation = try state.withLock { state -> UInt64? in
 			if let closed = state.closed { throw closed }
 			guard state.ready, !state.reading else { throw NetworkFailure.busy }
-			if state.eof { return true }
-			state.reading = true; state.readCancel = { waiter.resolveOnce(.failure($0)) }
-			return false
+			if state.eof { return nil }
+			state.reading = true
+			state.readGeneration &+= 1
+			state.readResult = nil
+			state.readContinuation = nil
+			return state.readGeneration
 		}
-		if ended { return Data() }
+		guard let generation else { return Data() }
 		defer { deadlines.remove(slot: .read) }
 		do {
 			try deadlines.insert(slot: .read, timeout: timeout) { [weak self] error in
-				if waiter.resolveOnce(.failure(error)) { self?.close(error) }
+				guard let self else { return }
+				if self.resolveRead(generation: generation, result: .failure(error)) { self.close(error) }
 			}
 		} catch { close(error); throw error }
 		connection.receive(minimumIncompleteLength: 1, maximumLength: maximumBytes) { [weak self] data, _, complete, error in
 			guard let self else { return }
-			self.state.withLock { $0.reading = false; $0.eof = complete; $0.readCancel = nil }
-			if let error { waiter.resolveOnce(.failure(error)); self.close(error) }
-			else if let data, !data.isEmpty { waiter.resolveOnce(.success(data)) }
-			else if complete { waiter.resolveOnce(.success(Data())) }
-			else { waiter.resolveOnce(.failure(NetworkFailure.invalid("empty TCP receive"))); self.close() }
+			if let error {
+				_ = self.resolveRead(generation: generation, result: .failure(error), complete: complete)
+				self.close(error)
+			} else if let data, !data.isEmpty {
+				_ = self.resolveRead(generation: generation, result: .success(data), complete: complete)
+			} else if complete {
+				_ = self.resolveRead(generation: generation, result: .success(Data()), complete: true)
+			} else {
+				_ = self.resolveRead(generation: generation, result: .failure(NetworkFailure.invalid("empty TCP receive")), complete: complete)
+				self.close()
+			}
 		}
-		do { return try await waiter.value() }
-		catch { close(error); throw error }
+		do {
+			return try await withTaskCancellationHandler {
+				try await withCheckedThrowingContinuation { continuation in
+					let resolved = state.withLock { state -> Result<Data, Error>? in
+						if state.readGeneration == generation {
+							if let result = state.readResult { return result }
+							state.readContinuation = continuation
+							return nil
+						}
+						return .failure(state.closed ?? NetworkFailure.closed)
+					}
+					if let resolved { continuation.resume(with: resolved) }
+				}
+			} onCancel: {
+				if self.resolveRead(generation: generation, result: .failure(CancellationError())) {
+					self.close(CancellationError())
+				}
+			}
+		} catch { close(error); throw error }
 	}
 	public func write(_ data: Data, timeout: TimeInterval = 30) async throws {
 		try Task.checkCancellation()
 		guard !data.isEmpty, data.count <= 1_048_576 else { throw NetworkFailure.invalid("TCP write size") }
-		let waiter = SingleWaiter<Void>()
-		try state.withLock { state in
+		let generation = try state.withLock { state -> UInt64 in
 			if let closed = state.closed { throw closed }
 			guard state.ready, !state.writing else { throw NetworkFailure.busy }
-			state.writing = true; state.writeCancel = { waiter.resolveOnce(.failure($0)) }
+			state.writing = true
+			state.writeGeneration &+= 1
+			state.writeResult = nil
+			state.writeContinuation = nil
+			return state.writeGeneration
 		}
 		defer { deadlines.remove(slot: .write) }
 		do {
 			try deadlines.insert(slot: .write, timeout: timeout) { [weak self] error in
-				if waiter.resolveOnce(.failure(error)) { self?.close(error) }
+				guard let self else { return }
+				if self.resolveWrite(generation: generation, result: .failure(error)) { self.close(error) }
 			}
 		} catch { close(error); throw error }
 		connection.send(content: data, completion: .contentProcessed { [weak self] error in
 			guard let self else { return }
-			self.state.withLock { $0.writing = false; $0.writeCancel = nil }
-			if let error { waiter.resolveOnce(.failure(error)); self.close(error) }
-			else { waiter.resolveOnce(.success(())) }
+			if let error {
+				_ = self.resolveWrite(generation: generation, result: .failure(error))
+				self.close(error)
+			} else {
+				_ = self.resolveWrite(generation: generation, result: .success(()))
+			}
 		})
-		do { try await waiter.value() }
-		catch { close(error); throw error }
+		do {
+			try await withTaskCancellationHandler {
+				try await withCheckedThrowingContinuation { continuation in
+					let resolved = state.withLock { state -> Result<Void, Error>? in
+						if state.writeGeneration == generation {
+							if let result = state.writeResult { return result }
+							state.writeContinuation = continuation
+							return nil
+						}
+						return .failure(state.closed ?? NetworkFailure.closed)
+					}
+					if let resolved { continuation.resume(with: resolved) }
+				}
+			} onCancel: {
+				if self.resolveWrite(generation: generation, result: .failure(CancellationError())) {
+					self.close(CancellationError())
+				}
+			}
+		} catch { close(error); throw error }
 	}
 	public func close() { close(NetworkFailure.closed) }
 	private func close(_ error: Error) {
-		let pending = state.withLock { state -> (Bool, (@Sendable (Error) -> Void)?, (@Sendable (Error) -> Void)?) in
+		let pending = state.withLock { state -> (Bool, CheckedContinuation<Data, Error>?, CheckedContinuation<Void, Error>?) in
 			guard state.closed == nil else { return (false, nil, nil) }
 			state.closed = error
-			let readCancel = state.readCancel; state.readCancel = nil
-			let writeCancel = state.writeCancel; state.writeCancel = nil
-			return (true, readCancel, writeCancel)
+			let readContinuation: CheckedContinuation<Data, Error>?
+			if state.reading, state.readResult == nil {
+				state.reading = false
+				state.readResult = .failure(error)
+				readContinuation = state.readContinuation
+				state.readContinuation = nil
+			} else {
+				readContinuation = nil
+			}
+			let writeContinuation: CheckedContinuation<Void, Error>?
+			if state.writing, state.writeResult == nil {
+				state.writing = false
+				state.writeResult = .failure(error)
+				writeContinuation = state.writeContinuation
+				state.writeContinuation = nil
+			} else {
+				writeContinuation = nil
+			}
+			return (true, readContinuation, writeContinuation)
 		}
 		guard pending.0 else { return }
 		opened.resolveOnce(.failure(error)); deadlines.close(error); connection.cancel()
-		pending.1?(error)
-		pending.2?(error)
+		pending.1?.resume(throwing: error)
+		pending.2?.resume(throwing: error)
 		onClose()
 	}
 	deinit { deadlines.close(NetworkFailure.closed); connection.cancel() }
