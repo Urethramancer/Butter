@@ -302,13 +302,17 @@ final class StorageState: @unchecked Sendable {
 		let previous = writeProfile?.enter(.progressInvalidation)
 		defer { writeProfile?.enter(previous) }
 		do {
-			closeOpenWriteFiles()
 			// Flush payload before publishing any progress record.
 			for index in pendingFlush.sorted() {
 				let (directory, path) = location(index)
-				if try directory.inspect(path) != nil {
-					let file = try directory.openFile(path); defer { close(file) }
-					try directory.sync(file); try directory.parent(path) { parent, _ in try directory.sync(parent) }
+				if let inspected = try directory.inspect(path) {
+					if let cached = openWriteFiles[index], inspected.sameFile(cached.stamp) {
+						try directory.sync(cached.fd)
+					} else {
+						let file = try directory.openFile(path); defer { close(file) }
+						try directory.sync(file)
+					}
+					try directory.parent(path) { parent, _ in try directory.sync(parent) }
 					event(.payloadFlushed(index))
 				}
 			}

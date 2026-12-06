@@ -178,8 +178,11 @@ final class StorageDirectory: @unchecked Sendable {
 		do {
 			return try parent(path) { directory, name in
 				guard let current = try inspect(name, at: directory) else { return nil }
-				guard exactStamp ? current == expected : current.sameFile(expected) else { return nil }
-				guard faccessat(directory, name, R_OK | W_OK, AT_EACCESS) == 0 else { return nil }
+				if exactStamp {
+					guard current == expected else { return nil }
+					return current
+				}
+				guard current.sameFile(expected), faccessat(directory, name, R_OK | W_OK, AT_EACCESS) == 0 else { return nil }
 				return current
 			}
 		}

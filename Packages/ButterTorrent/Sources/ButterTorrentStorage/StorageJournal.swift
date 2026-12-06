@@ -103,6 +103,7 @@ extension StorageState {
 	func persist(_ journal: StorageJournal) throws { try state.atomic(journal.encoded(), path: "operation.plist") }
 	func perform(after: StorageCheckpoint, entries: [StorageJournal.Entry], systemTrash: Bool = false, check: () throws -> Void) throws {
 		try ready(); try check()
+		closeOpenWriteFiles()
 		try save()
 		try invalidateChangedFiles()
 		var after = after
