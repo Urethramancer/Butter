@@ -8,7 +8,7 @@ extension StorageState {
 		var bytes: Range<Int>
 	}
 	// Validation and durable invalidation have completed before allocating this buffer.
-	func writeContiguousRanges(_ writes: [StorageWrite], segments: [[StorageLayout.Segment]], retainedFiles: UnsafeMutablePointer<[Int: (fd: Int32, stamp: FileStamp)]>? = nil, check: () throws -> Void) throws {
+	func writeContiguousRanges(_ writes: [StorageWrite], segments: [[StorageLayout.Segment]], check: () throws -> Void) throws {
 		let profile = writeProfile
 		profile?.enter(.packing)
 		let sorted = writes.indices.sorted {
@@ -43,50 +43,39 @@ extension StorageState {
 		StorageDiagnostics.count(.contiguousWriteRanges, ranges.count)
 		profile?.count("contiguousRanges", ranges.count)
 		for range in ranges { profile?.histogram("contiguousBytes", range.bytes.count) }
-		var files: [Int: (fd: Int32, stamp: FileStamp)] = [:], order: [Int] = []
-		var transferred = false
-		defer {
-			if !transferred {
-				profile?.enter(.cleanup)
-				for entry in files.values { close(entry.fd); profile?.count("descriptorCloses") }
-			}
-		}
-		for range in ranges {
-			profile?.enter(.prewriteChecks)
-			try check()
-			profile?.enter(.descriptorAcquisition)
-			profile?.count("descriptorAcquisitions")
-			let (directory, path) = location(range.file)
-			let file: Int32
-			var freshStamp: FileStamp?
-			if let cached = files[range.file] { file = cached.fd; profile?.count("descriptorHits"); StorageDiagnostics.count(.writeDescriptorCacheHits) }
-			else {
-				if files.count == 8 { let oldest = order.removeFirst(); profile?.enter(.cleanup); close(files.removeValue(forKey: oldest)!.fd); profile?.count("descriptorCloses"); profile?.enter(.descriptorAcquisition) }
-				let (openedFile, openedStamp) = try directory.openFileWithStamp(path, write: true)
-				file = openedFile; freshStamp = openedStamp; files[range.file] = (openedFile, openedStamp); order.append(range.file)
-			}
-			pendingFlush.insert(range.file)
-			let slice = UnsafeRawBufferPointer(start: target.baseAddress?.advanced(by: range.bytes.lowerBound), count: range.bytes.count)
-			try StorageDirectory.write(slice, to: file, offset: range.offset, maximumChunk: 1_048_576, profile: profile) {
-				// Refresh path, identity, link and permission observations on every retry.
+		var batchStamps: [Int: FileStamp] = [:]
+		do {
+			for range in ranges {
+				profile?.enter(.prewriteChecks)
 				try check()
-				let opened: FileStamp
-				if let initial = freshStamp { opened = initial; freshStamp = nil }
-				else { opened = try directory.stamp(file) }
-				guard let current = try directory.inspect(path), current.sameFile(opened) else { throw StorageFailure.invalid("payload replaced during write batch") }
-				if current != record.stamps[range.file] {
-					profile?.count(record.stamps[range.file] == nil ? "coalescedMismatchAbsent" : "coalescedMismatchRecorded")
-					try invalidateChangedFiles(external: record.stamps[range.file] != nil, origin: "coalesced")
+				profile?.enter(.descriptorAcquisition)
+				profile?.count("descriptorAcquisitions")
+				let (directory, path) = location(range.file)
+				let (file, openedStamp, _) = try acquireWriteFile(range.file, directory: directory, path: path, batchStamp: batchStamps[range.file], profile: profile)
+				if batchStamps[range.file] == nil { batchStamps[range.file] = openedStamp }
+				var freshStamp: FileStamp? = openedStamp
+				pendingFlush.insert(range.file)
+				let slice = UnsafeRawBufferPointer(start: target.baseAddress?.advanced(by: range.bytes.lowerBound), count: range.bytes.count)
+				try StorageDirectory.write(slice, to: file, offset: range.offset, maximumChunk: 1_048_576, profile: profile) {
+					// Refresh path, identity, link and permission observations on every retry.
+					try check()
+					let opened: FileStamp
+					if let initial = freshStamp { opened = initial; freshStamp = nil }
+					else { opened = try directory.stamp(file) }
+					guard let current = try directory.inspect(path), current.sameFile(opened) else { throw StorageFailure.invalid("payload replaced during write batch") }
+					if current != record.stamps[range.file] {
+						profile?.count(record.stamps[range.file] == nil ? "coalescedMismatchAbsent" : "coalescedMismatchRecorded")
+						try invalidateChangedFiles(external: record.stamps[range.file] != nil, origin: "coalesced")
+					}
 				}
+				profile?.enter(.postwriteStamping)
+				let finalStamp = try directory.stamp(file)
+				record.stamps[range.file] = finalStamp
+				openWriteFiles[range.file] = (file, finalStamp)
 			}
-			profile?.enter(.postwriteStamping)
-			let finalStamp = try directory.stamp(file)
-			record.stamps[range.file] = finalStamp
-			files[range.file] = (file, finalStamp)
-		}
-		if let retainedFiles {
-			retainedFiles.pointee = files
-			transferred = true
+		} catch {
+			closeOpenWriteFiles(profile: profile)
+			throw error
 		}
 	}
 }

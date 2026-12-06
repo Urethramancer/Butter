@@ -25,6 +25,9 @@ extension StorageState {
 	}
 	func reconcileFile(_ index: Int, stamp: FileStamp?, external: Bool = true) throws {
 		guard stamp != record.stamps[index] else { return }
+		if let cached = openWriteFiles[index], stamp.map({ !$0.sameFile(cached.stamp) }) ?? true {
+			closeOpenWriteFile(index)
+		}
 		fileGenerations[index] &+= 1
 		if external { integrityGeneration &+= 1 }
 		for piece in try layout.pieces(touchingFile: index) {

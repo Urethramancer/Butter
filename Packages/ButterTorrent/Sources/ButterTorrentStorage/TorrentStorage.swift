@@ -69,7 +69,7 @@ public actor TorrentStorage {
 		do { try await worker.run { [state] _ in
 			if state.closed { return }
 			guard !state.hasJournal else { throw StorageFailure.recoveryRequired("a filesystem operation is pending") }
-			try state.save(); state.closed = true; state.releaseScratch(); state.coordinator.release(state.owner); state.lease.release()
+			try state.save(); state.closed = true; state.closeOpenWriteFiles(); state.releaseScratch(); state.coordinator.release(state.owner); state.lease.release()
 		}; shutdownCompleted = true } catch { closing = shutdownCompleted; throw error }
 	}
 	deinit { checkpointTimer?.cancel() }
@@ -109,6 +109,8 @@ final class StorageState: @unchecked Sendable {
 	var pendingSince: TimeInterval?
 	private var scratchBuffer = UnsafeMutableRawBufferPointer(start: nil, count: 0)
 	private var merkleLeaves: [UInt8] = []
+	var openWriteFiles: [Int: (fd: Int32, stamp: FileStamp)] = [:]
+	var openWriteOrder: [Int] = []
 	let checkpointFailures = StorageCheckpointFailures()
 	var checkpointError: (any Error)? {
 		get { checkpointFailures.error }
@@ -186,7 +188,50 @@ final class StorageState: @unchecked Sendable {
 			}
 		} catch { coordinator.release(owner); throw error }
 	}
-	deinit { releaseScratch(); coordinator.release(owner) }
+	deinit { closeOpenWriteFiles(); releaseScratch(); coordinator.release(owner) }
+	func acquireWriteFile(_ index: Int, directory: StorageDirectory, path: String, batchStamp: FileStamp?, profile: StorageWriteProfile?) throws -> (fd: Int32, stamp: FileStamp, verifiedStamp: FileStamp?) {
+		if let cached = openWriteFiles[index] {
+			if let verified = try directory.verifyWritable(path, expected: cached.stamp, exactStamp: batchStamp == nil) {
+				profile?.count("descriptorHits")
+				StorageDiagnostics.count(.writeDescriptorCacheHits)
+				return (cached.fd, cached.stamp, verified)
+			}
+			if batchStamp != nil { throw StorageFailure.invalid("payload replaced during write batch") }
+			closeOpenWriteFile(index, profile: profile)
+		} else if batchStamp != nil {
+			throw StorageFailure.invalid("payload replaced during write batch")
+		}
+		if openWriteFiles.count == 8 {
+			let oldest = openWriteOrder.removeFirst()
+			if let entry = openWriteFiles.removeValue(forKey: oldest) {
+				profile?.enter(.cleanup)
+				close(entry.fd)
+				profile?.count("descriptorCloses")
+				profile?.enter(.descriptorAcquisition)
+			}
+		}
+		let (openedFile, openedStamp) = try directory.openFileWithStamp(path, write: true)
+		openWriteFiles[index] = (openedFile, openedStamp)
+		openWriteOrder.append(index)
+		return (openedFile, openedStamp, nil)
+	}
+	func closeOpenWriteFile(_ index: Int, profile: StorageWriteProfile? = nil) {
+		guard let entry = openWriteFiles.removeValue(forKey: index) else { return }
+		openWriteOrder.removeAll { $0 == index }
+		profile?.enter(.cleanup)
+		close(entry.fd)
+		profile?.count("descriptorCloses")
+	}
+	func closeOpenWriteFiles(profile: StorageWriteProfile? = nil) {
+		guard !openWriteFiles.isEmpty else { return }
+		profile?.enter(.cleanup)
+		for entry in openWriteFiles.values {
+			close(entry.fd)
+			profile?.count("descriptorCloses")
+		}
+		openWriteFiles.removeAll(keepingCapacity: true)
+		openWriteOrder.removeAll(keepingCapacity: true)
+	}
 	func scratch(minimumBytes: Int) -> UnsafeMutableRawBufferPointer {
 		guard minimumBytes > 0 else { return UnsafeMutableRawBufferPointer(start: nil, count: 0) }
 		if scratchBuffer.count < minimumBytes {
@@ -257,6 +302,7 @@ final class StorageState: @unchecked Sendable {
 		let previous = writeProfile?.enter(.progressInvalidation)
 		defer { writeProfile?.enter(previous) }
 		do {
+			closeOpenWriteFiles()
 			// Flush payload before publishing any progress record.
 			for index in pendingFlush.sorted() {
 				let (directory, path) = location(index)
@@ -338,14 +384,14 @@ final class StorageState: @unchecked Sendable {
 		try writeOperations([StorageWrite(piece: piece, offset: offset, data: data)], maximumBytes: 1_048_576, maximumCount: 1, check: check)
 	}
 
-	func verify(piece: Int, profileKind: StorageSynchronousProfile.Kind = .verification, openFiles: [Int: (fd: Int32, stamp: FileStamp)] = [:], check: () throws -> Void) throws -> Bool {
+	func verify(piece: Int, profileKind: StorageSynchronousProfile.Kind = .verification, check: () throws -> Void) throws -> Bool {
 		let profile = beginVerificationProfile(profileKind); defer { finishVerificationProfile(profile) }
 		try ready()
 		_ = try layout.length(of: piece)
 		let before = try observe(piece: piece)
 		try prepareVerification(of: piece)
 		let wasVerified = record.contains(piece); record.set(piece, false)
-		let valid = try checkedPiece(piece, before: before, openFiles: openFiles, check: check).valid
+		let valid = try checkedPiece(piece, before: before, check: check).valid
 		if valid { try requireFlush(piece: piece) }
 		record.set(piece, valid)
 		finishVerificationAttempt(piece)
@@ -368,18 +414,18 @@ final class StorageState: @unchecked Sendable {
 		guard try observe(piece: piece) == before else { throw StorageFailure.invalid("payload changed during read") }
 		return bytes
 	}
-	private func checkedPiece(_ piece: Int, range: Range<Int>? = nil, before: [StorageFileObservation], openFiles: [Int: (fd: Int32, stamp: FileStamp)] = [:], check: () throws -> Void) throws -> (valid: Bool, bytes: Data) {
+	private func checkedPiece(_ piece: Int, range: Range<Int>? = nil, before: [StorageFileObservation], check: () throws -> Void) throws -> (valid: Bool, bytes: Data) {
 		let expected = merkle.expected(piece)
 		if merkle.index.enabled && expected == nil { throw StorageFailure.missingHashes }
 		// The invalidation scan is also the verification baseline. Keep it across
 		// checkpoint work so replacements in that interval cannot escape detection.
 		let reusable: [Int: Int32]
-		if openFiles.isEmpty {
+		if openWriteFiles.isEmpty {
 			reusable = [:]
 		} else {
 			var matched: [Int: Int32] = [:]
 			for observation in before {
-				if let stamp = observation.stamp, let entry = openFiles[observation.index], stamp.sameFile(entry.stamp) {
+				if let stamp = observation.stamp, let entry = openWriteFiles[observation.index], stamp.sameFile(entry.stamp) {
 					matched[observation.index] = entry.fd
 				}
 			}

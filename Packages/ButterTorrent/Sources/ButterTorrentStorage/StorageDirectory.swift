@@ -174,6 +174,17 @@ final class StorageDirectory: @unchecked Sendable {
 		}
 		catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return nil }
 	}
+	func verifyWritable(_ path: String, expected: FileStamp, exactStamp: Bool = true) throws -> FileStamp? {
+		do {
+			return try parent(path) { directory, name in
+				guard let current = try inspect(name, at: directory) else { return nil }
+				guard exactStamp ? current == expected : current.sameFile(expected) else { return nil }
+				guard faccessat(directory, name, R_OK | W_OK, AT_EACCESS) == 0 else { return nil }
+				return current
+			}
+		}
+		catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return nil }
+	}
 	fileprivate func inspect(_ name: String, at directory: Int32) throws -> FileStamp? {
 		StorageDiagnostics.count(.filesInspected)
 		var value = stat()

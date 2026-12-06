@@ -122,6 +122,7 @@ extension StorageState {
 	}
 	func recover(acceptMatchingCopies: Bool, check: () throws -> Void) throws {
 		guard !closed else { throw StorageFailure.closed }
+		closeOpenWriteFiles()
 		guard hasJournal else { return }
 		var journal = try operationJournal()
 		try journal.validate(layout: layout, identity: record.metadataHash)
