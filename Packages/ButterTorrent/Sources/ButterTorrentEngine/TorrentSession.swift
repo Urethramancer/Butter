@@ -109,7 +109,7 @@ public actor TorrentSession {
 	private var launchWorker: Task<Void, Never>?
 	private var entries: [SessionEntry] = []
 	private var pendingMagnets: [SessionPendingMagnet] = []
-	private var events: [SessionEvent] = []
+	private var events = RingBuffer<SessionEvent>()
 	private var peerHints: PeerCandidateQueue<SessionPeerHint>?
 	private var exports: [UUID: (id: String, signal: AsyncStream<Void>.Continuation)] = [:]
 	public init(storage: URL, readPolicy: StorageReadPolicy = .strict, configuration: TCPTransferConfiguration = .init(), resources: TransferResources = .shared, maximumPeers: Int = 200,
@@ -538,7 +538,7 @@ public actor TorrentSession {
 			let fallback = await pending.tracker?.failure() ?? pending.trackerFailure
 			magnets.append(pending.snapshot(messages: messages, fallback: fallback))
 		}
-		let result = TorrentSessionSnapshot(transfers: snapshots, magnets: magnets, events: self.events, network: status); self.events.removeAll(); return result
+		let result = TorrentSessionSnapshot(transfers: snapshots, magnets: magnets, events: self.events.elements(), network: status); self.events.removeAll(keepingCapacity: true); return result
 	}
 	@discardableResult public func configurePeers(_ settings: SessionPeerSettings) async throws -> UInt16 {
 		try settings.validate()
@@ -878,7 +878,7 @@ public actor TorrentSession {
 		if metadata.trackerTiers.flatMap({ $0 }).contains(tracker) { return metadata }
 		return try TorrentMetadata(metadata.withTrackerTiers(metadata.trackerTiers + [[tracker]]))
 	}
-	private func emit(_ event: SessionEvent) { if events.count >= 1024 { events.removeFirst() }; events.append(event) }
+	private func emit(_ event: SessionEvent) { if events.count >= 1024 { _ = events.popFirst() }; events.append(event) }
 	private static func overlaps(_ a: InfoHashes, _ b: InfoHashes) -> Bool { (a.v1 != nil && a.v1 == b.v1) || (a.v2 != nil && a.v2 == b.v2) }
 	private static func wireHashes(_ hashes: InfoHashes) -> [Data] {
 		[hashes.v1, hashes.v2.map { Data($0.prefix(20)) }].compactMap { $0 }

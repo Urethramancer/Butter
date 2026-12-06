@@ -1,10 +1,11 @@
 import Foundation
+import ButterTorrentNetworking
 
 // A bounded, cancellable connector shared by tracker and discovery services.
 actor PeerCandidateQueue<Item: Hashable & Sendable> {
 	private let connect: @Sendable (Item) async -> Void
 	private let maximumPending: Int
-	private var pending: [Item] = []
+	private var pending = RingBuffer<Item>()
 	private var queued: Set<Item> = []
 	private var worker: Task<Void, Never>?
 	private var closed = false
@@ -15,7 +16,7 @@ actor PeerCandidateQueue<Item: Hashable & Sendable> {
 	func enqueue(_ items: [Item]) {
 		guard !closed, resetting == nil else { return }
 		for item in items.shuffled() where !queued.contains(item) {
-			if pending.count >= maximumPending { queued.remove(pending.removeFirst()) }; pending.append(item); queued.insert(item)
+			if pending.count >= maximumPending, let oldest = pending.popFirst() { queued.remove(oldest) }; pending.append(item); queued.insert(item)
 		}
 		start()
 	}

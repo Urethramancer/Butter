@@ -92,7 +92,7 @@ struct MSEKeyPair: Sendable {
 actor MSEWorkers {
 	static let shared = MSEWorkers()
 	private var active = 0
-	private var waiters: [(UUID, CheckedContinuation<Void, Error>)] = []
+	private var waiters = RingBuffer<(UUID, CheckedContinuation<Void, Error>)>()
 	var waitingCount: Int { waiters.count }
 	func acquire() async throws {
 		try Task.checkCancellation()
@@ -104,8 +104,8 @@ actor MSEWorkers {
 			try await withCheckedThrowingContinuation { waiters.append((id, $0)) }
 		} onCancel: { Task { await self.cancel(id) } }
 	}
-	private func cancel(_ id: UUID) { if let index = waiters.firstIndex(where: { $0.0 == id }) { waiters.remove(at: index).1.resume(throwing: CancellationError()) } }
-	func release() { if waiters.isEmpty { active -= 1 } else { waiters.removeFirst().1.resume() } }
+	private func cancel(_ id: UUID) { if let entry = waiters.removeFirst(where: { $0.0 == id }) { entry.1.resume(throwing: CancellationError()) } }
+	func release() { if let entry = waiters.popFirst() { entry.1.resume() } else { active -= 1 } }
 	func run<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
 		try await acquire(); defer { release() }
 		let work = Task.detached(priority: .utility) { try Task.checkCancellation(); return try body() }

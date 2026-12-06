@@ -6,7 +6,7 @@ import ButterTorrentStorage
 actor TransferPermits {
 	private var available: Int
 	private let capacity: Int
-	private var waiting: [(UUID, CheckedContinuation<Void, Error>)] = []
+	private var waiting = RingBuffer<(UUID, CheckedContinuation<Void, Error>)>()
 	private var closed = false
 	var waitingCount: Int { waiting.count }
 	var activeCount: Int { capacity - available }
@@ -22,14 +22,14 @@ actor TransferPermits {
 		} onCancel: { Task { await self.cancel(id) } }
 	}
 	private func cancel(_ id: UUID) {
-		if let index = waiting.firstIndex(where: { $0.0 == id }) { waiting.remove(at: index).1.resume(throwing: CancellationError()) }
+		if let entry = waiting.removeFirst(where: { $0.0 == id }) { entry.1.resume(throwing: CancellationError()) }
 	}
 	func release() {
-		if !waiting.isEmpty { waiting.removeFirst().1.resume() } else { available += 1 }
+		if let entry = waiting.popFirst() { entry.1.resume() } else { available += 1 }
 	}
 	func close() {
-		closed = true; let pending = waiting; waiting.removeAll()
-		for (_, continuation) in pending { continuation.resume(throwing: PeerFailure.closed) }
+		closed = true
+		while let (_, continuation) = waiting.popFirst() { continuation.resume(throwing: PeerFailure.closed) }
 	}
 }
 

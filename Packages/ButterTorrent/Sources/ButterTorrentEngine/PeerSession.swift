@@ -55,7 +55,7 @@ final class PeerSession: @unchecked Sendable {
 	private let transport: PeerStream?
 	private let lock = NSLock()
 	private let outputReady = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-	private var outgoing: [Outbound] = []
+	private var outgoing = RingBuffer<Outbound>(minimumCapacity: 16)
 	private var queuedBytes = 0
 	private var queuedMessages = 0
 	private var reservedBytes = 0
@@ -214,8 +214,10 @@ final class PeerSession: @unchecked Sendable {
 	}
 	func takeOutgoing(maximumCount: Int, maximumBytes: Int, pacedPayload: Int? = nil) -> [Outbound] {
 		lock.withLock {
+			let limit = min(maximumCount, outgoing.count)
 			var count = 0, bytes = 0, payload = 0
-			for item in outgoing.prefix(maximumCount) {
+			for index in 0..<limit {
+				let item = outgoing[index]
 				guard item.range.count <= maximumBytes - bytes else { break }
 				if let pacedPayload {
 					// Send leading control replies immediately. An already admitted
@@ -226,7 +228,10 @@ final class PeerSession: @unchecked Sendable {
 				}
 				count += 1; bytes += item.range.count
 			}
-			let result = Array(outgoing.prefix(count)); outgoing.removeFirst(count)
+			guard count > 0 else { return [] }
+			var result: [Outbound] = []
+			result.reserveCapacity(count)
+			for _ in 0..<count { result.append(outgoing.popFirst()!) }
 			queuedBytes -= bytes; queuedMessages -= count; return result
 		}
 	}
