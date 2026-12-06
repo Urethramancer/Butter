@@ -295,7 +295,7 @@ final class PeerSession: @unchecked Sendable {
 				batchBytes = download.pacedBatchBytes(forTCPDownload: true) ?? 262144
 				// Include the 13-byte wire header for each full payload block.
 				let framedBytes = (batchBytes / 16384) * (16384 + 13)
-				maximum = max(65536, min(262144, framedBytes))
+				maximum = max(65536, min(16 * (16384 + 13), framedBytes))
 			}
 			let admissionEnded = ReceivePipelineDiagnostics.tick()
 			let readStarted = ReceivePipelineDiagnostics.tick()

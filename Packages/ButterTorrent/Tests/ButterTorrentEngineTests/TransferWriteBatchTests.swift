@@ -192,7 +192,7 @@ private final class CoalescingPeerStream: PeerByteStream, @unchecked Sendable {
 			#expect(status.downloaded - status.redundantBytes == Int64(fixture.bytes.count))
 		}
 	}
-	@Test(arguments: [false, true], [(0, 262144), (1_048_576, 65536), (2_000_000, 6 * 16397)])
+	@Test(arguments: [false, true], [(0, 16 * 16397), (1_048_576, 65536), (2_000_000, 6 * 16397)])
 	func availableReadSpansDecoderFeedsAndFlushesBeforeControl(_ encrypted: Bool, _ cap: (rate: Int, maximum: Int)) async throws {
 		for (large, singleFile) in [(false, false), (true, false), (true, true)] {
 			let pieceLength = large ? 524288 : 32768, pieceCount = large ? 1 : 3
