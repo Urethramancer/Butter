@@ -208,13 +208,13 @@ final class EngineClock: TransportClock, @unchecked Sendable {
 	}
 	@Test func unrestrictedAdmissionTracksCompletedRateChanges() async throws {
 		let clock = EngineClock(), limiter = TransferRateLimiter(rate: 0, clock: clock)
-		#expect(await limiter.pacedBatchBytes() == nil)
+		#expect(limiter.pacedBatchBytes() == nil)
 		for rate in [100, 10] {
-			await limiter.set(rate); #expect(await limiter.pacedBatchBytes() != nil)
+			await limiter.set(rate); #expect(limiter.pacedBatchBytes() != nil)
 			let consuming = Task { try await limiter.consume(rate / 2) }
 			#expect(try await clock.nextSleep() == 0.5)
 			clock.advance(0.5); try await consuming.value
-			await limiter.set(0); #expect(await limiter.pacedBatchBytes() == nil)
+			await limiter.set(0); #expect(limiter.pacedBatchBytes() == nil)
 			try await limiter.consume(1_000_000)
 		}
 	}
@@ -224,32 +224,32 @@ final class EngineClock: TransportClock, @unchecked Sendable {
 		let second = TransferRateLimiter(rate: 0, clock: clock, shared: limits.download)
 		let upload = TransferRateLimiter(rate: 0, clock: clock, shared: limits.upload)
 		try await limits.set(download: 100, upload: 0)
-		#expect(await first.pacedBatchBytes() != nil)
-		#expect(await upload.pacedBatchBytes() == nil)
+		#expect(first.pacedBatchBytes() != nil)
+		#expect(upload.pacedBatchBytes() == nil)
 		clock.advance(1)
 		try await first.consume(75)
 		let waiting = Task { try await second.consume(50) }
 		#expect(try await clock.nextSleep() == 0.25)
 		clock.advance(0.25); try await waiting.value
 		try await limits.set(download: 0, upload: 10)
-		#expect(await second.pacedBatchBytes() == nil)
-		#expect(await upload.pacedBatchBytes() != nil)
+		#expect(second.pacedBatchBytes() == nil)
+		#expect(upload.pacedBatchBytes() != nil)
 		await second.set(20)
-		#expect(await second.pacedBatchBytes() != nil)
+		#expect(second.pacedBatchBytes() != nil)
 	}
 	@Test func pacedDownloadsBoundBatchesByBothRates() async throws {
 		let clock = EngineClock(), limits = SessionBandwidthLimits(clock: clock)
 		let lane = TransferRateLimiter(rate: 0, clock: clock, shared: limits.download)
-		#expect(await lane.downloadAdmission(bytes: 65_536, tcp: false) == .unrestricted)
+		#expect(lane.downloadAdmission(bytes: 65_536, tcp: false) == .unrestricted)
 		try await limits.set(download: 6_250_000, upload: 0)
-		#expect(await lane.downloadAdmission(bytes: 65_536, tcp: false) == .paced)
+		#expect(lane.downloadAdmission(bytes: 65_536, tcp: false) == .paced)
 		await lane.set(1_638_400)
-		#expect(await lane.downloadAdmission(bytes: 32_768, tcp: false) == .paced)
-		#expect(await lane.downloadAdmission(bytes: 49_152, tcp: false) == .individual)
-		#expect(await lane.downloadAdmission(bytes: 81_920, tcp: true) == .paced)
-		#expect(await lane.downloadAdmission(bytes: 81_921, tcp: true) == .individual)
+		#expect(lane.downloadAdmission(bytes: 32_768, tcp: false) == .paced)
+		#expect(lane.downloadAdmission(bytes: 49_152, tcp: false) == .individual)
+		#expect(lane.downloadAdmission(bytes: 81_920, tcp: true) == .paced)
+		#expect(lane.downloadAdmission(bytes: 81_921, tcp: true) == .individual)
 		try await limits.set(download: 125_000, upload: 0)
-		#expect(await lane.downloadAdmission(bytes: 32_768, tcp: false) == .individual)
+		#expect(lane.downloadAdmission(bytes: 32_768, tcp: false) == .individual)
 	}
 	@Test func cancelledUploadFramesShrinkThePendingSharedDebit() async throws {
 		let clock = EngineClock(), limits = SessionBandwidthLimits(clock: clock)
@@ -277,10 +277,10 @@ final class EngineClock: TransportClock, @unchecked Sendable {
 	@Test func permitsCancelQueuedWorkAndCloseAllWaiters() async throws {
 		let permits = TransferPermits(1); try await permits.acquire()
 		let cancelled = Task { try await permits.acquire() }
-		try await eventually { await permits.waitingCount == 1 }; cancelled.cancel()
+		try await eventually { permits.waitingCount == 1 }; cancelled.cancel()
 		await #expect(throws: CancellationError.self) { try await cancelled.value }
 		let closed = Task { try await permits.acquire() }
-		try await eventually { await permits.waitingCount == 1 }; await permits.close()
+		try await eventually { permits.waitingCount == 1 }; await permits.close()
 		await #expect(throws: PeerFailure.self) { try await closed.value }
 		await permits.release(); await #expect(throws: PeerFailure.self) { try await permits.acquire() }
 	}

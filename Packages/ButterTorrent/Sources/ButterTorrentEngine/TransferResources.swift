@@ -3,33 +3,74 @@ import os
 import ButterTorrentNetworking
 import ButterTorrentStorage
 
-actor TransferPermits {
-	private var available: Int
+final class TransferPermits: @unchecked Sendable {
+	private struct State {
+		var available: Int
+		var waiting = RingBuffer<(UUID, CheckedContinuation<Void, Error>)>()
+		var closed = false
+	}
 	private let capacity: Int
-	private var waiting = RingBuffer<(UUID, CheckedContinuation<Void, Error>)>()
-	private var closed = false
-	var waitingCount: Int { waiting.count }
-	var activeCount: Int { capacity - available }
-	init(_ count: Int = 4) { available = count; capacity = count }
-	func acquire() async throws {
-		try Task.checkCancellation(); guard !closed else { throw PeerFailure.closed }
-		if available > 0 { available -= 1; return }
-		guard waiting.count < 256 else { throw PeerFailure.limit("disk waiters") }
+	private let state: OSAllocatedUnfairLock<State>
+	var waitingCount: Int { state.withLock { $0.waiting.count } }
+	var activeCount: Int { state.withLock { capacity - $0.available } }
+	init(_ count: Int = 4) { capacity = count; state = OSAllocatedUnfairLock(initialState: State(available: count)) }
+	func acquire(isolation: isolated (any Actor)? = #isolation) async throws {
+		try Task.checkCancellation()
+		let acquired = try state.withLock { state -> Bool in
+			guard !state.closed else { throw PeerFailure.closed }
+			if state.available > 0 { state.available -= 1; return true }
+			guard state.waiting.count < 256 else { throw PeerFailure.limit("disk waiters") }
+			return false
+		}
+		if acquired { return }
 		let id = UUID()
 		try await withTaskCancellationHandler {
-			try Task.checkCancellation()
-			try await withCheckedThrowingContinuation { continuation in waiting.append((id, continuation)) }
-		} onCancel: { Task { await self.cancel(id) } }
+			try await withCheckedThrowingContinuation { continuation in
+				enum Action { case none, succeed, fail(Error) }
+				let action = state.withLock { state -> Action in
+					if Task.isCancelled { return .fail(CancellationError()) }
+					if state.closed { return .fail(PeerFailure.closed) }
+					if state.available > 0 { state.available -= 1; return .succeed }
+					guard state.waiting.count < 256 else { return .fail(PeerFailure.limit("disk waiters")) }
+					state.waiting.append((id, continuation))
+					return .none
+				}
+				switch action {
+				case .none: break
+				case .succeed: continuation.resume()
+				case .fail(let error): continuation.resume(throwing: error)
+				}
+			}
+		} onCancel: {
+			self.cancel(id)
+		}
 	}
 	private func cancel(_ id: UUID) {
-		if let entry = waiting.removeFirst(where: { $0.0 == id }) { entry.1.resume(throwing: CancellationError()) }
+		let waiter = state.withLock { $0.waiting.removeFirst(where: { $0.0 == id }) }
+		waiter?.1.resume(throwing: CancellationError())
 	}
-	func release() {
-		if let entry = waiting.popFirst() { entry.1.resume() } else { available += 1 }
+	func release(isolation: isolated (any Actor)? = #isolation) async {
+		releaseSync()
 	}
-	func close() {
-		closed = true
-		while let (_, continuation) = waiting.popFirst() { continuation.resume(throwing: PeerFailure.closed) }
+	func releaseSync() {
+		let waiter = state.withLock { state -> (UUID, CheckedContinuation<Void, Error>)? in
+			if let entry = state.waiting.popFirst() { return entry }
+			state.available += 1
+			return nil
+		}
+		waiter?.1.resume()
+	}
+	func close(isolation: isolated (any Actor)? = #isolation) async {
+		closeSync()
+	}
+	func closeSync() {
+		let pending = state.withLock { state -> [(UUID, CheckedContinuation<Void, Error>)] in
+			state.closed = true
+			let items = state.waiting.elements()
+			state.waiting.removeAll()
+			return items
+		}
+		for (_, continuation) in pending { continuation.resume(throwing: PeerFailure.closed) }
 	}
 }
 
@@ -59,6 +100,7 @@ actor TransferRateLimiter {
 	private let shared: TransferRateLimiter?
 	private let configuredRate: OSAllocatedUnfairLock<Int>
 	nonisolated var isLimited: Bool { configuredRate.withLock { $0 > 0 } }
+	nonisolated var isEffectivelyLimited: Bool { isLimited || (shared?.isLimited ?? false) }
 	init(rate: Int, clock: any TransportClock, shared: TransferRateLimiter? = nil) {
 		self.rate = rate; tokens = Double(rate); self.clock = clock; updated = clock.now()
 		self.shared = shared; configuredRate = OSAllocatedUnfairLock(initialState: rate)
@@ -70,14 +112,15 @@ actor TransferRateLimiter {
 	}
 	// TCP readers can amortise disk admission over 50 ms of payload. Writers and
 	// other transports use 20 ms. An oversized frame can still proceed on its own.
-	func pacedBatchBytes(forTCPDownload: Bool = false) -> Int? {
+	nonisolated func pacedBatchBytes(forTCPDownload: Bool = false) -> Int? {
+		let local = configuredRate.withLock { $0 }
 		let aggregate = shared?.configuredRate.withLock { $0 } ?? 0
-		if rate == 0 && aggregate == 0 { return nil }
-		let limit = rate == 0 || aggregate == 0 ? max(rate, aggregate) : min(rate, aggregate)
+		if local == 0 && aggregate == 0 { return nil }
+		let limit = local == 0 || aggregate == 0 ? max(local, aggregate) : min(local, aggregate)
 		return min(262144, limit / (forTCPDownload ? 20 : 50))
 	}
 	enum DownloadAdmission { case unrestricted, paced, individual }
-	func downloadAdmission(bytes: Int, tcp: Bool) -> DownloadAdmission {
+	nonisolated func downloadAdmission(bytes: Int, tcp: Bool) -> DownloadAdmission {
 		guard let maximum = pacedBatchBytes(forTCPDownload: tcp) else { return .unrestricted }
 		return bytes <= maximum ? .paced : .individual
 	}

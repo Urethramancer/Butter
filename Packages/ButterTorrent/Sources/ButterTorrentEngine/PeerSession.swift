@@ -246,7 +246,7 @@ final class PeerSession: @unchecked Sendable {
 	private func nextOutput(upload: TransferRateLimiter) async throws -> (bytes: Data, receipts: [OutputReceipt])? {
 		while true {
 			try Task.checkCancellation()
-			let pacedPayload = await upload.pacedBatchBytes()
+			let pacedPayload = upload.pacedBatchBytes()
 			// µTP retains each write against a shared transport budget; keep its frame-sized admission.
 			let items = takeOutgoing(maximumCount: stream.kind == .tcp ? 16 : 1, maximumBytes: 262144, pacedPayload: pacedPayload)
 			guard let first = items.first else { return nil }
@@ -292,7 +292,7 @@ final class PeerSession: @unchecked Sendable {
 			let admissionStarted = ReceivePipelineDiagnostics.tick()
 			var batchBytes = 262144, maximum = 65536
 			if stream.kind == .tcp {
-				batchBytes = await download.pacedBatchBytes(forTCPDownload: true) ?? 262144
+				batchBytes = download.pacedBatchBytes(forTCPDownload: true) ?? 262144
 				// Include the 13-byte wire header for each full payload block.
 				let framedBytes = (batchBytes / 16384) * (16384 + 13)
 				maximum = max(65536, min(262144, framedBytes))

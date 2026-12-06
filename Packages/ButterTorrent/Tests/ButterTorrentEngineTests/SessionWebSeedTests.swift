@@ -88,7 +88,7 @@ extension NativeSessionTests { @Suite struct SessionWebSeedTests {
 				try await session.run(id: "transfer", running: true)
 				try await eventually { try await session.snapshot().transfers[0].state.transfer?.downloaded == 10003 }
 				#expect(try await session.snapshot().transfers[0].state.storage.verifiedPieces.isEmpty)
-				#expect(await resources.web.activeCount == 0)
+				#expect(resources.web.activeCount == 0)
 				try await engineDeadline { try await session.pause(id: "transfer") }
 				#expect(try await session.snapshot().transfers[0].state.storage.downloaded == 10003)
 				try await session.run(id: "transfer", running: true, downloadLimit: 0)
@@ -197,9 +197,9 @@ extension NativeSessionTests { @Suite struct SessionWebSeedTests {
 					let session = TorrentSession(storage: root.appendingPathComponent("library"), resources: resources, webSeedTransport: transport); sessions.append(session)
 					try await addWebTransfer(session, metadata: metadata, root: root); try await session.run(id: "transfer", running: true)
 				}
-				try await eventually { let active = await transport.active, waiting = await resources.web.waitingCount; return active == 3 && waiting == 1 }
+				try await eventually { let active = await transport.active, waiting = resources.web.waitingCount; return active == 3 && waiting == 1 }
 				_ = try await sessions[3].remove(id: "transfer")
-				#expect(await transport.active == 3); #expect(await resources.web.waitingCount == 0)
+				#expect(await transport.active == 3); #expect(resources.web.waitingCount == 0)
 				try await sessions[0].pause(id: "transfer")
 				#expect(await transport.active == 2); #expect(await transport.maximumActive == 3)
 				for session in sessions { try await session.close() }

@@ -118,7 +118,7 @@ extension TCPTransfer {
 			try acceptPayload(peer, block: block, now: now)
 			var delivered = false
 			do {
-				do {
+				if downloadRate.isEffectivelyLimited {
 					let started = profile?.tick(); defer { profile?.end(.rateAdmission, since: started) }
 					try await downloadRate.consume(bytes.count)
 				}

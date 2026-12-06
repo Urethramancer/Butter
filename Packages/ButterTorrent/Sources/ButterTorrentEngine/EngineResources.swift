@@ -1,4 +1,5 @@
 import Foundation
+import os
 import ButterTorrentStorage
 
 public struct TransferResourceSnapshot: Sendable {
@@ -20,30 +21,30 @@ public final class TransferResources: Sendable {
 		disk = TransferPermits(maximumDiskOperations); pieces = SharedPieceCache(limit: maximumCachedBytes)
 	}
 	public func snapshot() async -> TransferResourceSnapshot {
-		let active = await disk.activeCount, waiting = await disk.waitingCount
+		let active = disk.activeCount, waiting = disk.waitingCount
 		let (cached, loading) = await pieces.usage
 		return TransferResourceSnapshot(diskOperations: active, waitingDiskOperations: waiting, cachedBytes: cached, loadingBytes: loading)
 	}
 }
 
 // Closing one transfer must cancel its own admission without closing the session budget.
-actor TransferDiskScope {
+final class TransferDiskScope: @unchecked Sendable {
 	private let local = TransferPermits()
 	private let shared: TransferPermits
-	private var closed = false
+	private let closed = OSAllocatedUnfairLock(initialState: false)
 	init(resources: TransferResources) { shared = resources.disk }
-	func acquire() async throws {
+	func acquire(isolation: isolated (any Actor)? = #isolation) async throws {
 		try await local.acquire()
 		do {
 			try await shared.acquire()
-			if closed || Task.isCancelled {
-				await shared.release()
+			if closed.withLock({ $0 }) || Task.isCancelled {
+				shared.releaseSync()
 				if Task.isCancelled { throw CancellationError() }; throw PeerFailure.closed
 			}
-		} catch { await local.release(); throw error }
+		} catch { local.releaseSync(); throw error }
 	}
-	func release() async { await shared.release(); await local.release() }
-	func close() async { closed = true; await local.close() }
+	func release(isolation: isolated (any Actor)? = #isolation) async { shared.releaseSync(); local.releaseSync() }
+	func close(isolation: isolated (any Actor)? = #isolation) async { closed.withLock { $0 = true }; local.closeSync() }
 }
 
 final class PieceCacheOwner: @unchecked Sendable {
