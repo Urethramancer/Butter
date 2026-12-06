@@ -2,10 +2,66 @@ import Foundation
 import ButterTorrentStorage
 
 struct PiecePicker {
+	enum BlockOwners {
+		case one(UUID, TimeInterval)
+		case many([UUID: TimeInterval])
+		var count: Int {
+			switch self {
+			case .one: return 1
+			case .many(let map): return map.count
+			}
+		}
+		var isEmpty: Bool {
+			switch self {
+			case .one: return false
+			case .many(let map): return map.isEmpty
+			}
+		}
+		func contains(_ peer: UUID) -> Bool {
+			switch self {
+			case .one(let id, _): return id == peer
+			case .many(let map): return map[peer] != nil
+			}
+		}
+		var singleTimestamp: TimeInterval? {
+			switch self {
+			case .one(_, let sent): return sent
+			case .many(let map): return map.count == 1 ? map.values.first : nil
+			}
+		}
+		mutating func insert(_ peer: UUID, at now: TimeInterval) {
+			switch self {
+			case .one(let id, let sent):
+				if id == peer { self = .one(peer, now) }
+				else { self = .many([id: sent, peer: now]) }
+			case .many(var map):
+				map[peer] = now
+				self = .many(map)
+			}
+		}
+		mutating func remove(_ peer: UUID) -> Bool {
+			switch self {
+			case .one(let id, _):
+				return id == peer
+			case .many(var map):
+				map[peer] = nil
+				if map.isEmpty { return true }
+				if map.count == 1, let first = map.first { self = .one(first.key, first.value) }
+				else { self = .many(map) }
+				return false
+			}
+		}
+		func others(excluding peer: UUID) -> [UUID] {
+			switch self {
+			case .one(let id, _): return id == peer ? [] : [id]
+			case .many(let map): return map.keys.filter { $0 != peer }
+			}
+		}
+	}
 	struct Active {
 		var received: Set<Int> = []
 		var writing: Set<Int> = []
-		var owners: [Int: [UUID: TimeInterval]] = [:]
+		var owners: [Int: BlockOwners] = [:]
 		var contributors: Set<UUID> = []
 		var verifying = false
 	}
@@ -44,7 +100,17 @@ struct PiecePicker {
 		for piece in active.keys where availability[piece] == 0 && active[piece]!.writing.isEmpty && !active[piece]!.verifying { active[piece] = nil }
 	}
 	mutating func release(_ peer: UUID) {
-		for piece in active.keys { for block in active[piece]!.owners.keys { active[piece]!.owners[block]![peer] = nil } }
+		for piece in Array(active.keys) {
+			guard var item = active[piece] else { continue }
+			var changed = false
+			for block in Array(item.owners.keys) {
+				if var entry = item.owners[block] {
+					if entry.remove(peer) { item.owners[block] = nil; changed = true }
+					else { item.owners[block] = entry; changed = true }
+				}
+			}
+			if changed { active[piece] = item }
+		}
 	}
 	func interested(_ peer: UUID) -> Bool {
 		guard missingWanted > 0, let bits = peers[peer] else { return false }
@@ -85,17 +151,29 @@ struct PiecePicker {
 		// when a stalled owner otherwise prevents a newly available peer making progress.
 		// Saturation alone is normal: give fresh requests a second to arrive before
 		// duplicating them throughout the download. The final tail stays immediate.
-		let remaining = wanted.subtracting(completed).subtracting(staged)
-		let tail = remaining.allSatisfy({ active[$0] != nil }) && remaining.reduce(0, { $0 + blocks($1).count - active[$1]!.received.count }) <= 32
+		let tail: Bool
+		if missingWanted - staged.count <= active.count {
+			let remaining = wanted.subtracting(completed).subtracting(staged)
+			tail = remaining.allSatisfy({ active[$0] != nil }) && remaining.reduce(0, { $0 + blockCount(of: $1) - active[$1]!.received.count }) <= 32
+		} else {
+			tail = false
+		}
 		if tail || (result.isEmpty && active.count >= maximumActive) {
-			for piece in candidates where active[piece]?.verifying == false {
-				for block in blocks(piece) where !active[piece]!.received.contains(block.offset) && !active[piece]!.writing.contains(block.offset) {
-					let owners = active[piece]!.owners[block.offset, default: [:]]
-					if owners.count == 1, owners[peer] == nil, tail || now - owners.values.first! >= 1 {
-						active[piece]!.owners[block.offset]![peer] = now; result.append(block)
-						if result.count == limit { return result }
+			for piece in candidates {
+				guard var item = active[piece], !item.verifying else { continue }
+				let length = pieceLength(piece)
+				var changed = false
+				for offset in stride(from: 0, to: length, by: 16384) where !item.received.contains(offset) && !item.writing.contains(offset) {
+					if var entry = item.owners[offset], entry.count == 1, !entry.contains(peer),
+						let sent = entry.singleTimestamp, tail || now - sent >= 1 {
+						entry.insert(peer, at: now)
+						item.owners[offset] = entry
+						changed = true
+						result.append(PeerBlock(piece: piece, offset: offset, length: min(16384, length - offset)))
+						if result.count == limit { active[piece] = item; return result }
 					}
 				}
+				if changed { active[piece] = item }
 			}
 		}
 		return result
@@ -116,42 +194,68 @@ struct PiecePicker {
 	// Extend an existing reservation for one HTTP range without crossing a piece
 	// boundary or taking blocks already assigned to another source.
 	mutating func extendContiguousAllocation(_ peer: UUID, block: PeerBlock, limit: Int, now: TimeInterval) -> [PeerBlock] {
-		guard limit > 0, active[block.piece]?.owners[block.offset]?[peer] != nil else { return [] }
+		guard limit > 0, var item = active[block.piece], item.owners[block.offset]?.contains(peer) == true else { return [] }
 		var result = [block]
-		for next in blocks(block.piece) where next.offset > block.offset {
-			guard result.count < limit, !active[block.piece]!.received.contains(next.offset),
-				!active[block.piece]!.writing.contains(next.offset), active[block.piece]!.owners[next.offset, default: [:]].isEmpty else { break }
-			active[block.piece]!.owners[next.offset] = [peer: now]; result.append(next)
+		let length = pieceLength(block.piece)
+		for offset in stride(from: block.offset + 16384, to: length, by: 16384) {
+			guard result.count < limit, !item.received.contains(offset),
+				!item.writing.contains(offset), item.owners[offset]?.isEmpty ?? true else { break }
+			item.owners[offset] = .one(peer, now)
+			result.append(PeerBlock(piece: block.piece, offset: offset, length: min(16384, length - offset)))
 		}
+		if result.count > 1 { active[block.piece] = item }
 		return result
 	}
 	private mutating func reserve(_ peer: UUID, candidates: [Int], limit: Int, now: TimeInterval) -> [PeerBlock] {
 		var result: [PeerBlock] = []
+		result.reserveCapacity(min(limit, 32))
 		for piece in candidates {
-			if active[piece] == nil {
-				guard active.count < maximumActive else { break }; active[piece] = Active()
+			var item: Active
+			var created = false
+			if let existing = active[piece] {
+				guard !existing.verifying else { continue }
+				item = existing
+			} else {
+				guard active.count < maximumActive else { break }
+				item = Active(); created = true
 			}
-			guard !active[piece]!.verifying else { continue }
 			let length = pieceLength(piece)
-			for offset in stride(from: 0, to: length, by: 16384) where !active[piece]!.received.contains(offset) && !active[piece]!.writing.contains(offset) {
-				if active[piece]!.owners[offset, default: [:]].isEmpty {
-					active[piece]!.owners[offset] = [peer: now]
+			var modified = created
+			for offset in stride(from: 0, to: length, by: 16384) where !item.received.contains(offset) && !item.writing.contains(offset) {
+				if item.owners[offset]?.isEmpty ?? true {
+					item.owners[offset] = .one(peer, now); modified = true
 					result.append(PeerBlock(piece: piece, offset: offset, length: min(16384, length - offset)))
-					if result.count == limit { return result }
+					if result.count == limit { active[piece] = item; return result }
 				}
 			}
+			if modified { active[piece] = item }
 		}
 		return result
 	}
 	mutating func begin(_ peer: UUID, block: PeerBlock) -> [UUID]? {
-		guard var item = active[block.piece], !item.received.contains(block.offset), !item.writing.contains(block.offset), item.owners[block.offset]?[peer] != nil else { return nil }
-		let cancel = item.owners[block.offset]!.keys.filter { $0 != peer }
+		guard var item = active[block.piece], !item.received.contains(block.offset), !item.writing.contains(block.offset),
+			let entry = item.owners[block.offset], entry.contains(peer) else { return nil }
+		let cancel = entry.others(excluding: peer)
 		item.owners[block.offset] = nil; item.writing.insert(block.offset); item.contributors.insert(peer); active[block.piece] = item
-		return Array(cancel)
+		return cancel
 	}
 	// Predict only from accepted, staged blocks; do not advance picker state before
 	// their disk job succeeds. Other in-flight writes must finish separately.
 	func firstCompletedPiece(afterWriting blocks: [PeerBlock]) -> Int? {
+		guard let first = blocks.first else { return nil }
+		if blocks.allSatisfy({ $0.piece == first.piece }) {
+			guard let item = active[first.piece] else { return nil }
+			let needed = blockCount(of: first.piece)
+			guard item.received.count + item.writing.count == needed, blocks.count >= item.writing.count else { return nil }
+			if blocks.count == item.writing.count {
+				for index in blocks.indices {
+					let offset = blocks[index].offset
+					guard item.writing.contains(offset) else { return nil }
+					for prior in 0..<index where blocks[prior].offset == offset { return nil }
+				}
+				return first.piece
+			}
+		}
 		var written: [Int: Set<Int>] = [:]
 		for block in blocks {
 			guard let item = active[block.piece], item.writing.contains(block.offset) else { continue }
@@ -173,7 +277,11 @@ struct PiecePicker {
 		item.writing.remove(block.offset); item.owners[block.offset] = nil
 		if availability[block.piece] == 0 && item.writing.isEmpty { active[block.piece] = nil } else { active[block.piece] = item }
 	}
-	mutating func rejected(_ peer: UUID, block: PeerBlock) { active[block.piece]?.owners[block.offset]?[peer] = nil }
+	mutating func rejected(_ peer: UUID, block: PeerBlock) {
+		guard var item = active[block.piece], var entry = item.owners[block.offset] else { return }
+		if entry.remove(peer) { item.owners[block.offset] = nil } else { item.owners[block.offset] = entry }
+		active[block.piece] = item
+	}
 	mutating func verified(_ piece: Int, valid: Bool) -> Set<UUID> {
 		let contributors = active.removeValue(forKey: piece)?.contributors ?? []
 		if valid { recordCompletion(piece) }; return contributors
@@ -196,12 +304,34 @@ struct PiecePicker {
 	}
 	mutating func expired(now: TimeInterval, timeout: TimeInterval) -> [(UUID, PeerBlock)] {
 		var expired: [(UUID, PeerBlock)] = []
-		for piece in active.keys {
-			for block in blocks(piece) {
-				for (peer, sent) in active[piece]!.owners[block.offset, default: [:]] where now - sent >= timeout {
-					active[piece]!.owners[block.offset]![peer] = nil; expired.append((peer, block))
+		for piece in Array(active.keys) {
+			guard var item = active[piece] else { continue }
+			let length = pieceLength(piece)
+			var changed = false
+			for offset in Array(item.owners.keys) {
+				guard let entry = item.owners[offset] else { continue }
+				let block = PeerBlock(piece: piece, offset: offset, length: min(16384, length - offset))
+				switch entry {
+				case .one(let peer, let sent):
+					if now - sent >= timeout {
+						item.owners[offset] = nil; changed = true
+						expired.append((peer, block))
+					}
+				case .many(var map):
+					var entryChanged = false
+					for (peer, sent) in map where now - sent >= timeout {
+						map[peer] = nil; entryChanged = true
+						expired.append((peer, block))
+					}
+					if entryChanged {
+						if map.isEmpty { item.owners[offset] = nil }
+						else if map.count == 1, let first = map.first { item.owners[offset] = .one(first.key, first.value) }
+						else { item.owners[offset] = .many(map) }
+						changed = true
+					}
 				}
 			}
+			if changed { active[piece] = item }
 		}
 		return expired
 	}
