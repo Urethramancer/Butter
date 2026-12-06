@@ -42,8 +42,30 @@ extension TorrentStorage {
 
 extension StorageState {
 	private func invalidateWriteTargets(_ segments: [[StorageLayout.Segment]]) throws {
+		var singleTarget = -1
+		var multipleTargets = false
 		var targets: Set<Int> = []
-		for parts in segments { for segment in parts where !segment.padding { targets.insert(segment.file) } }
+		for parts in segments {
+			for segment in parts where !segment.padding {
+				if !multipleTargets {
+					if singleTarget < 0 { singleTarget = segment.file }
+					else if singleTarget != segment.file {
+						multipleTargets = true
+						targets.insert(singleTarget)
+						targets.insert(segment.file)
+					}
+				} else {
+					targets.insert(segment.file)
+				}
+			}
+		}
+		if !multipleTargets {
+			guard singleTarget >= 0 else { writeProfile?.count("targetFiles", 0); return }
+			writeProfile?.count("targetFiles", 1)
+			let (directory, path) = location(singleTarget)
+			try reconcileFile(singleTarget, stamp: try directory.inspect(path))
+			return
+		}
 		writeProfile?.count("targetFiles", targets.count)
 		let scan = StorageStampScan()
 		// Inspect every target before changing progress. Other files are checked by
@@ -95,14 +117,25 @@ extension StorageState {
 		profile?.enter(.targetInspection)
 		try invalidateWriteTargets(segments)
 		profile?.enter(.progressInvalidation)
-		let pieces = Set(writes.map(\.piece))
-		let invalidated = pieces.filter(committedContains)
-		for piece in pieces { record.set(piece, false); recoveryChecked[piece / 8] &= ~UInt8(128 >> (piece % 8)) }
-		if !invalidated.isEmpty {
-			// Leave invalidated bits false after failure: save may detect an external edit.
-			try save()
+		let firstPiece = writes[0].piece
+		if writes.allSatisfy({ $0.piece == firstPiece }) {
+			let wasCommitted = committedContains(firstPiece)
+			record.set(firstPiece, false); recoveryChecked[firstPiece / 8] &= ~UInt8(128 >> (firstPiece % 8))
+			if wasCommitted {
+				// Leave invalidated bits false after failure: save may detect an external edit.
+				try save()
+			}
+			try forgetPendingVerification(firstPiece)
+		} else {
+			let pieces = Set(writes.map(\.piece))
+			let invalidated = pieces.filter(committedContains)
+			for piece in pieces { record.set(piece, false); recoveryChecked[piece / 8] &= ~UInt8(128 >> (piece % 8)) }
+			if !invalidated.isEmpty {
+				// Leave invalidated bits false after failure: save may detect an external edit.
+				try save()
+			}
+			for piece in pieces { try forgetPendingVerification(piece) }
 		}
-		for piece in pieces { try forgetPendingVerification(piece) }
 		if coalescing {
 			try writeContiguousRanges(writes, segments: segments, check: checked); outcome = "succeeded"; return
 		}

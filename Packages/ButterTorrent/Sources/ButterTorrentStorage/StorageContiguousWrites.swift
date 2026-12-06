@@ -43,7 +43,8 @@ extension StorageState {
 		StorageDiagnostics.count(.contiguousWriteRanges, ranges.count)
 		profile?.count("contiguousRanges", ranges.count)
 		for range in ranges { profile?.histogram("contiguousBytes", range.bytes.count) }
-		var batchStamps: [Int: FileStamp] = [:]
+		var firstBatchFile = -1, firstBatchStamp: FileStamp?
+		var extraBatchStamps: [Int: FileStamp] = [:]
 		do {
 			for range in ranges {
 				profile?.enter(.prewriteChecks)
@@ -51,18 +52,30 @@ extension StorageState {
 				profile?.enter(.descriptorAcquisition)
 				profile?.count("descriptorAcquisitions")
 				let (directory, path) = location(range.file)
-				let (file, openedStamp, _) = try acquireWriteFile(range.file, directory: directory, path: path, batchStamp: batchStamps[range.file], profile: profile)
-				if batchStamps[range.file] == nil { batchStamps[range.file] = openedStamp }
+				let existingBatchStamp = range.file == firstBatchFile ? firstBatchStamp : extraBatchStamps[range.file]
+				let (file, openedStamp, verifiedStamp) = try acquireWriteFile(range.file, directory: directory, path: path, batchStamp: existingBatchStamp, profile: profile)
+				if existingBatchStamp == nil {
+					if firstBatchFile < 0 { firstBatchFile = range.file; firstBatchStamp = openedStamp }
+					else { extraBatchStamps[range.file] = openedStamp }
+				}
 				var freshStamp: FileStamp? = openedStamp
+				var initialVerified: FileStamp? = verifiedStamp
 				pendingFlush.insert(range.file)
 				let slice = UnsafeRawBufferPointer(start: target.baseAddress?.advanced(by: range.bytes.lowerBound), count: range.bytes.count)
 				try StorageDirectory.write(slice, to: file, offset: range.offset, maximumChunk: 1_048_576, profile: profile) {
-					// Refresh path, identity, link and permission observations on every retry.
-					try check()
-					let opened: FileStamp
-					if let initial = freshStamp { opened = initial; freshStamp = nil }
-					else { opened = try directory.stamp(file) }
-					guard let current = try directory.inspect(path), current.sameFile(opened) else { throw StorageFailure.invalid("payload replaced during write batch") }
+					// Reuse the stamp just verified by acquireWriteFile on the initial attempt;
+					// refresh path, identity, link and permission observations on every retry.
+					let current: FileStamp
+					if let verified = initialVerified {
+						initialVerified = nil; freshStamp = nil; current = verified
+					} else {
+						try check()
+						let opened: FileStamp
+						if let initial = freshStamp { opened = initial; freshStamp = nil }
+						else { opened = try directory.stamp(file) }
+						guard let inspected = try directory.inspect(path), inspected.sameFile(opened) else { throw StorageFailure.invalid("payload replaced during write batch") }
+						current = inspected
+					}
 					if current != record.stamps[range.file] {
 						profile?.count(record.stamps[range.file] == nil ? "coalescedMismatchAbsent" : "coalescedMismatchRecorded")
 						try invalidateChangedFiles(external: record.stamps[range.file] != nil, origin: "coalesced")

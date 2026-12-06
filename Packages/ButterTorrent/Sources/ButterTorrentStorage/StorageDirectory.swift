@@ -130,6 +130,10 @@ final class StorageDirectory: @unchecked Sendable {
 		return FileStamp(value)
 	}
 	func parent<T>(_ path: String, create: Bool = false, _ body: (Int32, String) throws -> T) throws -> T {
+		if !path.utf8.contains(47) {
+			guard StorageLayout.validComponent(path) else { throw StorageFailure.invalid("relative file path") }
+			return try body(fd, path)
+		}
 		let parts = try StorageLayout.components(path)
 		if parts.count == 1 { return try body(fd, parts[0]) }
 		var directory = fd
@@ -178,10 +182,8 @@ final class StorageDirectory: @unchecked Sendable {
 		do {
 			return try parent(path) { directory, name in
 				guard let current = try inspect(name, at: directory) else { return nil }
-				if exactStamp {
-					guard current == expected else { return nil }
-					return current
-				}
+				if current == expected { return current }
+				if exactStamp { return nil }
 				guard current.sameFile(expected), faccessat(directory, name, R_OK | W_OK, AT_EACCESS) == 0 else { return nil }
 				return current
 			}
