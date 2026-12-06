@@ -177,9 +177,13 @@ extension StorageState {
 					record.stamps[segment.file] = finalStamp
 					openWriteFiles[segment.file] = (file, finalStamp)
 				}
+				if let pieceLength = try? layout.length(of: write.piece) {
+					pieceAssembly.record(piece: write.piece, pieceLength: pieceLength, offset: write.offset, data: write.data)
+				}
 			}
 		} catch {
 			closeOpenWriteFiles(profile: profile)
+			pieceAssembly.clear()
 			throw error
 		}
 		outcome = "succeeded"

@@ -29,7 +29,10 @@ extension StorageState {
 			closeOpenWriteFile(index)
 		}
 		fileGenerations[index] &+= 1
-		if external { integrityGeneration &+= 1 }
+		if external {
+			integrityGeneration &+= 1
+			pieceAssembly.clear()
+		}
 		for piece in try layout.pieces(touchingFile: index) {
 			if record.contains(piece) { StorageDiagnostics.count(.verificationInvalidations) }
 			record.set(piece, false)

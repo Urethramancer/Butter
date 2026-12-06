@@ -99,12 +99,23 @@ extension StorageState {
 			}
 		} catch {
 			closeOpenWriteFiles(profile: profile)
+			pieceAssembly.clear()
 			throw error
 		}
+		let completeScratchRange: Range<Int>?
 		if pieceContiguous, let verifiedPiece, pieceStartCursor >= 0,
 			pieceCovered == (try layout.length(of: verifiedPiece)) {
-			return pieceStartCursor..<(pieceStartCursor + pieceCovered)
+			completeScratchRange = pieceStartCursor..<(pieceStartCursor + pieceCovered)
+		} else {
+			completeScratchRange = nil
 		}
-		return nil
+		for index in indices {
+			let write = writes[index]
+			if completeScratchRange != nil, write.piece == verifiedPiece { continue }
+			if let pieceLength = try? layout.length(of: write.piece) {
+				pieceAssembly.record(piece: write.piece, pieceLength: pieceLength, offset: write.offset, data: write.data)
+			}
+		}
+		return completeScratchRange
 	}
 }

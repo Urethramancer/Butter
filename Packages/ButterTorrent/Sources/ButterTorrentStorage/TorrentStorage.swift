@@ -109,6 +109,7 @@ final class StorageState: @unchecked Sendable {
 	var pendingSince: TimeInterval?
 	private var scratchBuffer = UnsafeMutableRawBufferPointer(start: nil, count: 0)
 	private var merkleLeaves: [UInt8] = []
+	var pieceAssembly = StoragePieceAssemblyCache()
 	var openWriteFiles: [Int: (fd: Int32, stamp: FileStamp)] = [:]
 	var openWriteOrder: [Int] = []
 	let checkpointFailures = StorageCheckpointFailures()
@@ -231,6 +232,7 @@ final class StorageState: @unchecked Sendable {
 		}
 		openWriteFiles.removeAll(keepingCapacity: true)
 		openWriteOrder.removeAll(keepingCapacity: true)
+		pieceAssembly.clear()
 	}
 	func scratch(minimumBytes: Int) -> UnsafeMutableRawBufferPointer {
 		guard minimumBytes > 0 else { return UnsafeMutableRawBufferPointer(start: nil, count: 0) }
@@ -247,6 +249,7 @@ final class StorageState: @unchecked Sendable {
 			scratchBuffer = UnsafeMutableRawBufferPointer(start: nil, count: 0)
 		}
 		merkleLeaves.removeAll(keepingCapacity: false)
+		pieceAssembly.releaseAll()
 	}
 	func claim(extra: [URL] = []) throws {
 		let paths = record.paths.indices.filter { !layout.files[$0].pad }.map { location($0).0.url.appendingPathComponent(location($0).1) }
@@ -412,12 +415,25 @@ final class StorageState: @unchecked Sendable {
 			range.count == length,
 			range.upperBound <= scratchBuffer.count,
 			let base = scratchBuffer.baseAddress {
+			pieceAssembly.discard(piece: piece)
 			let expected = merkle.expected(piece)
 			if merkle.index.enabled && expected == nil { throw StorageFailure.missingHashes }
 			try check()
 			let result = try digestPieceBuffer(piece, bytes: UnsafeRawBufferPointer(start: base.advanced(by: range.lowerBound), count: range.count))
+			guard try observe(piece: piece) == before else { throw StorageFailure.invalid("payload changed during verification") }
+			valid = result.legacyValid && result.root == expected
+		} else if integrityGeneration == generationBefore,
+			before.allSatisfy({ $0.stamp != nil }),
+			let assembled = pieceAssembly.takeComplete(piece: piece, expectedLength: length) {
+			defer { pieceAssembly.recycle(assembled) }
+			let expected = merkle.expected(piece)
+			if merkle.index.enabled && expected == nil { throw StorageFailure.missingHashes }
+			try check()
+			let result = try digestPieceBuffer(piece, bytes: UnsafeRawBufferPointer(start: assembled.baseAddress, count: length))
+			guard try observe(piece: piece) == before else { throw StorageFailure.invalid("payload changed during verification") }
 			valid = result.legacyValid && result.root == expected
 		} else {
+			pieceAssembly.discard(piece: piece)
 			valid = try checkedPiece(piece, before: before, check: check).valid
 		}
 		if valid { try requireFlush(piece: piece) }
@@ -500,6 +516,7 @@ final class StorageState: @unchecked Sendable {
 		} else {
 			root = nil
 		}
+		event(.pieceHashed(piece))
 		return (legacyValid, root)
 	}
 	func digestPiece(_ piece: Int, range: Range<Int>? = nil, overlay: [Int: (StorageDirectory, String)] = [:], openFiles: [Int: Int32] = [:], check: () throws -> Void) throws -> (legacyValid: Bool, root: Data?, bytes: Data) {
