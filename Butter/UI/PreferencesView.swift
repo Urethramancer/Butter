@@ -119,7 +119,7 @@ struct NetworkPreferences: View {
 			Section("Blocklists") {
 				ForEach(store.preferences.blocklists) { source in HStack { Text(source.name); Spacer(); Text("\(source.ranges.count) ranges").foregroundStyle(.secondary); Button { store.preferences.blocklists.removeAll { $0.id == source.id } } label: { Image(systemName: "minus.circle") }.controlHelp("Remove blocklist \(source.name)") } }
 				HStack { Button("Import…") { importBlocklists() }.help("Import one or more IP blocklist files."); Button("Export Optimised List…") { exportBlocklist() }.disabled(store.preferences.blocklists.isEmpty).help("Save the merged, optimised IP blocklist.") }
-				Text("Supports IP addresses, CIDR and PeerGuardian/eMule ranges. All imported sources are combined.").font(.caption).foregroundStyle(.secondary)
+				Text("Supports IP addresses, CIDR and PeerGuardian/eMule ranges (plain text, .gz, .zip, .xz). All imported sources are combined.").font(.caption).foregroundStyle(.secondary)
 			}
 		}.formStyle(.grouped)
 	}
@@ -143,7 +143,7 @@ struct NetworkPreferences: View {
 		panel.begin { response in guard response == .OK else { return }; Task { @MainActor in
 			do {
 				let urls = panel.urls
-				let sources = try await Task.detached { try urls.map { url in BlocklistSource(name: url.lastPathComponent, ranges: try Blocklist.parse(String(contentsOf: url, encoding: .utf8))) } }.value
+				let sources = try await Task.detached { try urls.map { url in BlocklistSource(name: url.lastPathComponent, ranges: try Blocklist.load(from: url)) } }.value
 				store.preferences.blocklists.append(contentsOf: sources)
 			} catch { store.report(error) }
 		} }

@@ -220,8 +220,11 @@ struct AddRequest: Identifiable {
 	func applyNetwork() async {
 		do {
 			_ = try await engine.perform("settings", networkSettings())
-			let ranges = Blocklist.merge(preferences.blocklists.flatMap(\.ranges))
-			_ = try await engine.perform("blocklist", ["ranges": ranges.map { ["first": $0.first, "last": $0.last] }])
+			let allRanges = preferences.blocklists.flatMap(\.ranges)
+			let payload = await Task.detached {
+				Blocklist.merge(allRanges).map { ["first": $0.first, "last": $0.last] }
+			}.value
+			_ = try await engine.perform("blocklist", ["ranges": payload])
 		} catch { report(error) }
 	}
 	func networkSettings(port: Int? = nil) -> [String: Any] {

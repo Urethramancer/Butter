@@ -102,6 +102,22 @@ func observation(_ id: String, _ priority: TransferPriority = .normal, order: In
 		try require(ranges.count == 2 && ranges[0] == IPRange(first: "1.2.3.0", last: "1.2.3.21"), "Merge overlaps and adjacent ranges")
 		let roundTrip = try Blocklist.parse(Blocklist.export(ranges)); try require(roundTrip == ranges, "Optimised export round trip")
 		do { _ = try Blocklist.parse("invalid\n1.2.3.999"); throw TestFailure(description: "Malformed lines accepted") } catch is TestFailure { throw TestFailure(description: "Malformed lines accepted") } catch { }
+
+		// PeerGuardian labels with hyphens, commas, slashes, colons and IPv6 ranges.
+		let pg = """
+		"ATV-Production" TV comp:10.0.0.0-10.0.0.3
+		"BANK", Joint-stock/Ltd:10.0.0.4-10.0.0.7
+		blocklist_de:2001:41d0:1004:38::1-2001:41d0:1004:38::1
+		404: Not Found
+		"""
+		let decoded = try Blocklist.decode(Data(pg.utf8), name: "pg.txt")
+		try require(decoded == [IPRange(first: "10.0.0.0", last: "10.0.0.7"), IPRange(first: "2001:41d0:1004:38::1", last: "2001:41d0:1004:38::1")], "PeerGuardian labels, IPv6 and stray line skip")
+		do { _ = try Blocklist.decode(Data("404: Not Found\n".utf8), name: "empty.txt"); throw TestFailure(description: "Empty decoded blocklist accepted") } catch is TestFailure { throw TestFailure(description: "Empty decoded blocklist accepted") } catch { }
+
+		// Gzip-compressed blocklist (minimal valid gzip member containing "10.1.0.1-10.1.0.2\n").
+		let gzipData = Data([0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x33, 0x34, 0xD0, 0x33, 0xD4, 0x03, 0x62, 0x5D, 0x43, 0x08, 0xC3, 0x88, 0x0B, 0x00, 0xA5, 0xBB, 0xF1, 0x7E, 0x12, 0x00, 0x00, 0x00])
+		let unzipped = try Blocklist.decode(gzipData, name: "sample.txt.gz")
+		try require(unzipped == [IPRange(first: "10.1.0.1", last: "10.1.0.2")], "Gzip blocklist decode")
 	}
 	static func persistenceAndWatcher() async throws {
 		let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
