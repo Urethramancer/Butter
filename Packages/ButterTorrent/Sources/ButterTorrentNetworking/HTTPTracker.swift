@@ -25,11 +25,12 @@ public struct TrackerRequest: Sendable {
 	public var counters: TrackerCounters
 	public var event: TrackerEvent?
 	public var trackerID: Data?
+	public var key: String?
 	public var wantedPeers: Int
 	public init(infoHash: Data, peerID: Data, port: UInt16, counters: TrackerCounters,
-		event: TrackerEvent? = nil, trackerID: Data? = nil, wantedPeers: Int = 50) {
+		event: TrackerEvent? = nil, trackerID: Data? = nil, key: String? = nil, wantedPeers: Int = 50) {
 		self.infoHash = infoHash; self.peerID = peerID; self.port = port; self.counters = counters
-		self.event = event; self.trackerID = trackerID; self.wantedPeers = wantedPeers
+		self.event = event; self.trackerID = trackerID; self.key = key; self.wantedPeers = wantedPeers
 	}
 	public func url(for tracker: URL) throws -> URL {
 		try HTTPURL.validate(tracker, tracker: true)
@@ -44,12 +45,19 @@ public struct TrackerRequest: Sendable {
 		]
 		if let event { fields.append(("event", event.rawValue)) }
 		if let trackerID { fields.append(("trackerid", HTTPURL.encode(trackerID))) }
+		if let key { fields.append(("key", key)) }
 		return try HTTPURL.query(tracker, fields: fields, reserved: ["info_hash", "peer_id", "port", "uploaded", "downloaded", "left", "corrupt", "redundant", "compact", "numwant", "event", "trackerid", "ip", "ipv4", "ipv6", "key", "supportcrypto", "no_peer_id"])
 	}
 	func validateFields() throws {
 		guard infoHash.count == 20, peerID.count == 20, port > 0, counters.uploaded >= 0,
 			counters.downloaded >= 0, counters.left >= 0, counters.corrupt >= 0, counters.redundant >= 0, (0...200).contains(wantedPeers),
 			(trackerID?.count ?? 0) <= 1024 else { throw HTTPServiceError.invalid("announce fields") }
+		if let key {
+			guard !key.isEmpty, key.utf8.count <= 64,
+				key.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95 }) else {
+				throw HTTPServiceError.invalid("tracker key")
+			}
+		}
 	}
 }
 

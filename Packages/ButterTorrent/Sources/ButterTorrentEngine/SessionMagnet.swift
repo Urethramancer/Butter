@@ -28,9 +28,12 @@ final class SessionPendingMagnet {
 	var trackerFailure = ""
 	var verified: (TorrentMetadata, NetworkEndpoint?)?
 	var promotion: Task<Void, Never>?
+	var peerID: Data
+	var trackerKey: String
 	init(id: String, state: PendingMagnetState, configuration: TCPTransferConfiguration) {
 		self.id = id; self.state = state; magnet = state.magnet; destination = state.destination
 		downloadLimit = configuration.downloadLimit; uploadLimit = configuration.uploadLimit
+		peerID = configuration.identity.makePeerID(); trackerKey = ClientIdentity.makeTrackerKey()
 	}
 	func snapshot(messages: [URL: String], fallback: String) -> SessionMagnetSnapshot {
 		let trackers = magnet.trackers.map { url in SessionTrackerSnapshot(url: url, message: URL(string: url).flatMap { messages[$0] } ?? fallback) }
@@ -47,6 +50,7 @@ actor SessionMagnetResolver {
 	}
 	nonisolated let id = UUID()
 	private let magnet: Magnet
+	private let peerID: Data
 	private let budget: TCPPeerBudget
 	private let permits: TransferPermits
 	private let configuration: TCPTransferConfiguration
@@ -56,9 +60,9 @@ actor SessionMagnetResolver {
 	private var queue: PeerCandidateQueue<Candidate>?
 	private var incoming: [UUID: (PeerStream, Task<Void, Never>)] = [:]
 	private var closed = false
-	init(magnet: Magnet, budget: TCPPeerBudget, permits: TransferPermits, configuration: TCPTransferConfiguration, clock: any TransportClock,
+	init(magnet: Magnet, peerID: Data, budget: TCPPeerBudget, permits: TransferPermits, configuration: TCPTransferConfiguration, clock: any TransportClock,
 		transport: @escaping @Sendable (NetworkEndpoint) async throws -> UTPTransport?, verified: @escaping @Sendable (TorrentMetadata, NetworkEndpoint?) async -> Void) {
-		self.magnet = magnet; self.budget = budget; self.permits = permits; self.configuration = configuration; self.clock = clock
+		self.magnet = magnet; self.peerID = peerID; self.budget = budget; self.permits = permits; self.configuration = configuration; self.clock = clock
 		self.transport = transport; self.verified = verified
 	}
 	func enqueue(_ peers: [NetworkEndpoint], utp: UTPTransport? = nil) async {
@@ -73,7 +77,7 @@ actor SessionMagnetResolver {
 			try Task.checkCancellation(); guard !closed else { throw PeerFailure.closed }
 			let utp: UTPTransport?
 			if let chosen = candidate.utp { utp = chosen } else { utp = try await transport(candidate.endpoint) }
-			let exchange = MetadataExchange(clock: clock, budget: budget, encryption: configuration.encryption, utp: utp)
+			let exchange = MetadataExchange(clock: clock, budget: budget, encryption: configuration.encryption, utp: utp, identity: configuration.identity, peerID: peerID)
 			let metadata = try await exchange.fetch(magnet, peers: [candidate.endpoint], timeout: 30)
 			try Task.checkCancellation()
 			await finish(metadata, endpoint: candidate.endpoint)
@@ -98,7 +102,7 @@ actor SessionMagnetResolver {
 		catch { try? await stream.raw.shutdown(); return }
 		do {
 			try Task.checkCancellation()
-			let (metadata, port) = try await MetadataExchange.receive(magnet, from: stream, hello: hello, peerID: peerID, clock: clock)
+			let (metadata, port) = try await MetadataExchange.receive(magnet, from: stream, hello: hello, peerID: peerID, identity: configuration.identity, clock: clock)
 			try? await stream.raw.shutdown()
 			try Task.checkCancellation()
 			await finish(metadata, endpoint: port.map { NetworkEndpoint(address: endpoint.address, port: $0) })

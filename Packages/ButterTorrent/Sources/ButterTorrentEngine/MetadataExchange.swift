@@ -8,17 +8,21 @@ public actor MetadataExchange {
 	private let budget: TCPPeerBudget
 	private let encryption: PeerEncryptionConfiguration
 	private let utp: UTPTransport?
+	private let identity: ClientIdentity
+	private let peerID: Data?
 	private var busy = false
-	public init(clock: any TransportClock = ContinuousTransportClock(), budget: TCPPeerBudget = TCPPeerBudget(limit: 4), encryption: PeerEncryptionConfiguration = .init(), utp: UTPTransport? = nil) { self.clock = clock; self.budget = budget; self.encryption = encryption; self.utp = utp }
+	public init(clock: any TransportClock = ContinuousTransportClock(), budget: TCPPeerBudget = TCPPeerBudget(limit: 4), encryption: PeerEncryptionConfiguration = .init(), utp: UTPTransport? = nil, identity: ClientIdentity = .default, peerID: Data? = nil) {
+		self.clock = clock; self.budget = budget; self.encryption = encryption; self.utp = utp; self.identity = identity; self.peerID = peerID
+	}
 	public func fetch(_ magnet: Magnet, peers: [NetworkEndpoint], timeout: TimeInterval = 60) async throws -> TorrentMetadata {
 		guard !busy else { throw PeerFailure.limit("simultaneous metadata resolutions") }
 		guard (1...32).contains(peers.count), timeout.isFinite, (0.1...120).contains(timeout) else { throw PeerFailure.invalid("metadata resolution limits") }
 		busy = true; defer { busy = false }
 		var seen: Set<NetworkEndpoint> = []
-		let peers = peers.filter { seen.insert($0).inserted }, clock = clock, budget = budget, encryption = encryption, utp = utp, deadline = clock.now() + timeout
+		let peers = peers.filter { seen.insert($0).inserted }, clock = clock, budget = budget, encryption = encryption, utp = utp, identity = identity, peerID = peerID ?? identity.makePeerID(), deadline = clock.now() + timeout
 		return try await withThrowingTaskGroup(of: Result<TorrentMetadata, Error>.self) { group in
 			func add(_ endpoint: NetworkEndpoint) {
-				group.addTask { do { return .success(try await Self.fetchPeer(magnet, endpoint: endpoint, deadline: deadline, clock: clock, budget: budget, encryption: encryption, utp: utp)) } catch { return .failure(error) } }
+				group.addTask { do { return .success(try await Self.fetchPeer(magnet, endpoint: endpoint, peerID: peerID, identity: identity, deadline: deadline, clock: clock, budget: budget, encryption: encryption, utp: utp)) } catch { return .failure(error) } }
 			}
 			var next = 0, failure: Error = PeerFailure.invalid("no metadata provider")
 			while next < min(4, peers.count) { add(peers[next]); next += 1 }
@@ -32,9 +36,8 @@ public actor MetadataExchange {
 			throw failure
 		}
 	}
-	private static func fetchPeer(_ magnet: Magnet, endpoint: NetworkEndpoint, deadline: TimeInterval, clock: any TransportClock, budget: TCPPeerBudget, encryption: PeerEncryptionConfiguration, utp: UTPTransport?) async throws -> TorrentMetadata {
+	private static func fetchPeer(_ magnet: Magnet, endpoint: NetworkEndpoint, peerID: Data, identity: ClientIdentity, deadline: TimeInterval, clock: any TransportClock, budget: TCPPeerBudget, encryption: PeerEncryptionConfiguration, utp: UTPTransport?) async throws -> TorrentMetadata {
 		let v2 = magnet.hashes.v2.map { Data($0.prefix(20)) }, primary = v2 ?? magnet.hashes.v1!
-		let peerID = Data("-BTMETA-".utf8) + Data((0..<12).map { _ in UInt8.random(in: 0...255) })
 		func open(_ hash: Data) async throws -> (PeerStream, PeerWireDecoder) {
 			try await openPeer(endpoint: endpoint, hash: hash, peerID: peerID, v2: hash == v2, deadline: deadline, clock: clock, budget: budget, encryption: encryption, utp: utp)
 		}
@@ -48,12 +51,12 @@ public actor MetadataExchange {
 		let (stream, decoder) = connection
 		defer { stream.close() }
 		do {
-			let (metadata, _) = try await receiveInfo(magnet, stream: stream, ready: decoder, deadline: deadline, clock: clock)
+			let (metadata, _) = try await receiveInfo(magnet, stream: stream, ready: decoder, identity: identity, deadline: deadline, clock: clock)
 			if let datagramStream = stream.raw as? UTPStream, deadline > clock.now() { try? await datagramStream.finish(timeout: min(2, deadline - clock.now())) }
 			try? await stream.raw.shutdown(); return metadata
 		} catch { try? await stream.raw.shutdown(); throw error }
 	}
-	static func receive(_ magnet: Magnet, from stream: PeerStream, hello: PeerHandshake, peerID: Data, clock: any TransportClock) async throws -> (TorrentMetadata, UInt16?) {
+	static func receive(_ magnet: Magnet, from stream: PeerStream, hello: PeerHandshake, peerID: Data, identity: ClientIdentity = .default, clock: any TransportClock) async throws -> (TorrentMetadata, UInt16?) {
 		let deadline = clock.now() + 30
 		let v2 = magnet.hashes.v2.map { Data($0.prefix(20)) }
 		guard hello.infoHash == magnet.hashes.v1 || hello.infoHash == v2,
@@ -64,7 +67,7 @@ public actor MetadataExchange {
 		var features = PeerFeatures(); features.extended = true; features.v2 = hello.infoHash == v2
 		decoder.negotiate(features)
 		try await stream.write(response.encoded, timeout: 10)
-		return try await receiveInfo(magnet, stream: stream, ready: decoder, deadline: deadline, clock: clock)
+		return try await receiveInfo(magnet, stream: stream, ready: decoder, identity: identity, deadline: deadline, clock: clock)
 	}
 
 	private static func readHandshake(_ stream: PeerStream, hash: Data, deadline: TimeInterval, clock: any TransportClock) async throws -> PeerWireDecoder {
@@ -94,10 +97,10 @@ public actor MetadataExchange {
 			return (stream, decoder)
 		} catch { try? await stream.raw.shutdown(); throw error }
 	}
-	private static func receiveInfo(_ magnet: Magnet, stream: PeerStream, ready: PeerWireDecoder, deadline: TimeInterval, clock: any TransportClock) async throws -> (TorrentMetadata, UInt16?) {
+	private static func receiveInfo(_ magnet: Magnet, stream: PeerStream, ready: PeerWireDecoder, identity: ClientIdentity, deadline: TimeInterval, clock: any TransportClock) async throws -> (TorrentMetadata, UInt16?) {
 		func remaining() throws -> TimeInterval { let seconds = deadline - clock.now(); guard seconds > 0 else { throw NetworkFailure.timedOut }; return min(10, seconds) }
 		var decoder = ready, extensions = ExtensionHandshake(), size: Int?, chunks: [Int: Data] = [:], pending: Set<Int> = [], requested = 0
-		let handshake = extensionDictionary(["m": extensionDictionary(["ut_metadata": .integer(1)]), "v": .bytes(Data("Butter metadata".utf8)), "reqq": .integer(1)])
+		let handshake = extensionDictionary(["m": extensionDictionary(["ut_metadata": .integer(1)]), "v": .bytes(Data(identity.extendedClientName.utf8)), "reqq": .integer(1)])
 		try await stream.write(PeerMessage.extended(0, handshake.encoded()).encoded(), timeout: remaining())
 		var messages = 0
 		while true {

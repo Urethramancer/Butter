@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 import Testing
 import ButterTorrentMetadata
+import ButterTorrentNetworking
 import ButterTorrentStorage
 @testable import ButterTorrentEngine
 
@@ -58,7 +59,7 @@ extension NativeSessionTests { @Suite struct TorrentSessionTests {
 			#expect(first == second)
 			#expect(try TorrentMetadata(first).pieceLayers == fixture.metadata.pieceLayers)
 			let active = try await session.snapshot()
-			#expect(active.transfers[0].state.transfer?.peers.contains { $0.endpoint == endpoint && $0.client == "Butter Swift" && $0.transport == .tcp } == true)
+			#expect(active.transfers[0].state.transfer?.peers.contains { $0.endpoint == endpoint && $0.client == ClientIdentity.default.extendedClientName && $0.transport == .tcp } == true)
 			try await session.pause(id: "transfer")
 			let snapshot = try await session.snapshot(), downloaded = snapshot.transfers[0].state.storage.downloaded
 			#expect(downloaded > 0)
@@ -190,6 +191,36 @@ extension NativeSessionTests { @Suite struct TorrentSessionTests {
 			try FileManager.default.removeItem(at: state); try FileManager.default.moveItem(at: retained, to: state)
 			_ = try await session.add(id: "transfer", source: source, destination: fixture.root.appendingPathComponent("source"), restore: true)
 		}
+	}
+	@Test func transfersRotateDistinctPeerIDsWithConfiguredIdentity() async throws {
+		let first = try V2Fixture(version: 2), second = try V2Fixture(version: 3)
+		let library = first.root.appendingPathComponent("library")
+		let sourceA = first.root.appendingPathComponent("a.torrent"), sourceB = second.root.appendingPathComponent("b.torrent")
+		try first.metadata.document.original.write(to: sourceA)
+		try second.metadata.document.original.write(to: sourceB)
+		var configuration = plainTransferConfiguration()
+		configuration.identity = ClientIdentity(version: "0.20.2")
+		let session = TorrentSession(storage: library, configuration: configuration)
+		let peer = try await first.engine("peerA", seed: true), other = try await second.engine("peerB", seed: true)
+		let (endpointA, acceptA) = try await first.provider(peer), (endpointB, acceptB) = try await second.provider(other)
+		do {
+			_ = try await session.add(id: "a", source: sourceA, destination: first.root.appendingPathComponent("dl-a"))
+			_ = try await session.add(id: "b", source: sourceB, destination: second.root.appendingPathComponent("dl-b"))
+			try await session.run(id: "a", running: true); try await session.run(id: "b", running: true)
+			_ = try await session.connect(id: "a", to: endpointA); try await acceptA.value
+			_ = try await session.connect(id: "b", to: endpointB); try await acceptB.value
+			try await eventually {
+				let a = await peer.snapshot().peers.first, b = await other.snapshot().peers.first
+				return a?.peerID != nil && !(a?.client.isEmpty ?? true) && b?.peerID != nil && !(b?.client.isEmpty ?? true)
+			}
+			let seenA = try #require(await peer.snapshot().peers.first)
+			let seenB = try #require(await other.snapshot().peers.first)
+			#expect(seenA.peerID != seenB.peerID)
+			#expect(seenA.peerID?.prefix(8) == Data("-Bu0K20-".utf8))
+			#expect(seenB.peerID?.prefix(8) == Data("-Bu0K20-".utf8))
+			#expect(seenA.client == "Butter 0.20.2" && seenB.client == "Butter 0.20.2")
+			try await cleanup(session); await first.close(); await second.close()
+		} catch { try? await cleanup(session); await first.close(); await second.close(); throw error }
 	}
 	private func withSession(_ body: (TransferFixture, TorrentSession, URL, URL) async throws -> Void) async throws {
 		let fixture = try TransferFixture(), library = fixture.root.appendingPathComponent("library"), source = fixture.root.appendingPathComponent("input.torrent")

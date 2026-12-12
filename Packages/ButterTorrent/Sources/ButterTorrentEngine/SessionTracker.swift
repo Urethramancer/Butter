@@ -24,29 +24,29 @@ actor SessionTracker {
 	private var loop: Task<Void, Never>?
 	private var stopping: Task<Void, Never>?
 	private var lastFailure = ""
-	init(metadata: TorrentMetadata, owner: ManagedTransfer, peerID: Data, port: UInt16, preferV2: Bool, initial: ManagedTransferSnapshot,
+	init(metadata: TorrentMetadata, owner: ManagedTransfer, peerID: Data, key: String? = nil, port: UInt16, preferV2: Bool, initial: ManagedTransferSnapshot,
 		baseline: TrackerCounters, client: any TrackerAnnouncing, clock: any TransportClock, peer: @escaping @Sendable (TrackerPeer) async -> Void) throws {
 		self.owner = owner; self.clock = clock; resolver = nil
 		let candidates = PeerCandidateQueue(connect: peer); self.candidates = candidates
 		self.baseline = baseline; counters = Self.counters(initial, metadata: metadata, baseline: baseline); self.initial = counters
-		announcer = try Self.makeAnnouncer(tiers: metadata.trackerTiers, hashes: metadata.hashes, peerID: peerID, port: port, preferV2: preferV2,
+		announcer = try Self.makeAnnouncer(tiers: metadata.trackerTiers, hashes: metadata.hashes, peerID: peerID, key: key, port: port, preferV2: preferV2,
 			counters: counters, client: client, clock: clock, privateTorrent: metadata.inspection.private) { _ in
 				await candidates.reset(); try await owner.disconnectPeers()
 			}
 	}
-	init(magnet: Magnet, resolver: SessionMagnetResolver, peerID: Data, port: UInt16, preferV2: Bool, client: any TrackerAnnouncing, clock: any TransportClock) throws {
+	init(magnet: Magnet, resolver: SessionMagnetResolver, peerID: Data, key: String? = nil, port: UInt16, preferV2: Bool, client: any TrackerAnnouncing, clock: any TransportClock) throws {
 		owner = nil; candidates = nil; self.resolver = resolver; self.clock = clock
 		// The reference announces 16 KiB left when there is no file layout yet.
 		let unknown = TrackerCounters(left: 16_384); initial = unknown; counters = unknown; baseline = TrackerCounters(left: 0)
-		announcer = try Self.makeAnnouncer(tiers: magnet.trackers.map { [$0] }, hashes: magnet.hashes, peerID: peerID, port: port, preferV2: preferV2,
+		announcer = try Self.makeAnnouncer(tiers: magnet.trackers.map { [$0] }, hashes: magnet.hashes, peerID: peerID, key: key, port: port, preferV2: preferV2,
 			counters: unknown, client: client, clock: clock, privateTorrent: false) { _ in }
 	}
-	private static func makeAnnouncer(tiers: [[String]], hashes: InfoHashes, peerID: Data, port: UInt16, preferV2: Bool, counters: TrackerCounters,
+	private static func makeAnnouncer(tiers: [[String]], hashes: InfoHashes, peerID: Data, key: String?, port: UInt16, preferV2: Bool, counters: TrackerCounters,
 		client: any TrackerAnnouncing, clock: any TransportClock, privateTorrent: Bool, beforeSwitch: @escaping @Sendable (URL) async throws -> Void) throws -> TrackerAnnouncer {
 		let v2 = hashes.v2.map { Data($0.prefix(20)) }, hash = preferV2 ? v2 ?? hashes.v1! : hashes.v1 ?? v2!
 		return try TrackerAnnouncer(tiers: tiers.map { tier in
 			try tier.map { guard let url = URL(string: $0) else { throw HTTPServiceError.invalid("tracker URL") }; return url }
-		}, request: TrackerRequest(infoHash: hash, peerID: peerID, port: port, counters: counters), client: client, clock: clock,
+		}, request: TrackerRequest(infoHash: hash, peerID: peerID, port: port, counters: counters, key: key), client: client, clock: clock,
 			additionalInfoHashes: [hashes.v1, v2].compactMap { $0 }.filter { $0 != hash }, privateTorrent: privateTorrent, beforeSwitch: beforeSwitch)
 	}
 	func start() {

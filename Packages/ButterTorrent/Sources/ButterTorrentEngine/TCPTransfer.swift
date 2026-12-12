@@ -26,6 +26,7 @@ public struct TCPTransferConfiguration: Sendable {
 	public var listenPort: UInt16 = 0
 	public var dhtPort: UInt16 = 0
 	public var encryption = PeerEncryptionConfiguration()
+	public var identity = ClientIdentity.default
 	public init() {}
 	func validate() throws {
 		guard (1...1000).contains(maximumPeers), (1...32).contains(pipeline), (1...32).contains(uploadSlots),
@@ -233,14 +234,14 @@ public actor TCPTransfer {
 		guard storage.infoHashes == metadata.hashes else { throw PeerFailure.invalid("metadata/storage identity") }
 		let initial = try await storage.snapshot()
 		guard !initial.needsRecovery else { throw StorageFailure.recoveryRequired("recover files before starting a transfer") }
-		let identity = peerID ?? Data("-BT0001-".utf8) + Data((0..<12).map { _ in UInt8.random(in: 0...255) })
+		let identity = peerID ?? configuration.identity.makePeerID()
 		let hashes = try await storage.availableHashes()
 		let transfer = try TCPTransfer(metadata: metadata, storage: storage, initial: initial, hashes: hashes, configuration: configuration,
 			peerID: identity, budget: budget ?? TCPPeerBudget(limit: configuration.maximumPeers), resources: resources, clock: clock)
 		try await transfer.flushInitialCompletion()
 		await transfer.startTicker()
 		await transfer.scheduleBackgroundRecovery()
-		await transfer.startWebSeeds(client: webSeedClient ?? WebSeedClient(transport: NetworkHTTPTransport(clock: clock, addressFilter: configuration.addressFilter), clock: clock, maximumBytes: 16384), admission: resources.web)
+		await transfer.startWebSeeds(client: webSeedClient ?? WebSeedClient(transport: NetworkHTTPTransport(clock: clock, addressFilter: configuration.addressFilter, userAgent: configuration.identity.userAgent), clock: clock, maximumBytes: 16384), admission: resources.web)
 		return transfer
 	}
 	private func flushInitialCompletion() async throws {

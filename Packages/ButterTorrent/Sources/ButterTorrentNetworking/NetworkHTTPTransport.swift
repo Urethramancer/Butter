@@ -5,11 +5,14 @@ public actor NetworkHTTPTransport: HTTPTransport {
 	private let maximumRequests: Int
 	private let resolver: any AddressResolving
 	private let clock: any TransportClock
+	private let userAgent: String
 	private var addressFilter: PeerAddressFilter
 	private var active = 0
-	public init(maximumRequests: Int = 8, resolver: any AddressResolving = SystemAddressResolver(), clock: any TransportClock = ContinuousTransportClock(), addressFilter: PeerAddressFilter = .init()) {
+	public init(maximumRequests: Int = 8, resolver: any AddressResolving = SystemAddressResolver(), clock: any TransportClock = ContinuousTransportClock(), addressFilter: PeerAddressFilter = .init(), userAgent: String = ClientIdentity.default.userAgent) {
 		self.maximumRequests = max(1, min(maximumRequests, 64)); self.resolver = resolver; self.clock = clock
 		self.addressFilter = addressFilter
+		let validAgent = !userAgent.isEmpty && userAgent.utf8.count <= 256 && !userAgent.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 })
+		self.userAgent = validAgent ? userAgent : ClientIdentity.default.userAgent
 	}
 	/// Changes filtering for subsequent pinned connection attempts; owners drain active requests first.
 	public func setAddressFilter(_ filter: PeerAddressFilter) { addressFilter = filter }
@@ -72,7 +75,7 @@ public actor NetworkHTTPTransport: HTTPTransport {
 		if let port = url.port { authority += ":\(port)" }
 		var fields = headers
 		if !fields.keys.contains(where: { $0.lowercased() == "accept-encoding" }) { fields["Accept-Encoding"] = "identity" }
-		if !fields.keys.contains(where: { $0.lowercased() == "user-agent" }) { fields["User-Agent"] = "Butter/Swift" }
+		if !fields.keys.contains(where: { $0.lowercased() == "user-agent" }) { fields["User-Agent"] = userAgent }
 		var head = "\(method) \(target) HTTP/1.1\r\nHost: \(authority)\r\nConnection: close\r\n"
 		for (name, value) in fields { head += "\(name): \(value)\r\n" }
 		if method == "POST" { head += "Content-Length: \(request.body.count)\r\n" }

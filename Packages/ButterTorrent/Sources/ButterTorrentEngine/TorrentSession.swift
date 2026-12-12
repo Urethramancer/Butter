@@ -67,10 +67,13 @@ private final class SessionEntry {
 	var tracker: SessionTracker?
 	var trackerMessages: [URL: String] = [:]
 	var trackerFailure = ""
+	var peerID: Data
+	var trackerKey: String
 	let trackerBaseline: TrackerCounters
 	init(id: String, metadata: TorrentMetadata, prepared: PreparedTransferState, owner: ManagedTransfer, last: ManagedTransferSnapshot, configuration: TCPTransferConfiguration) {
 		self.id = id; self.metadata = metadata; self.prepared = prepared; self.owner = owner; self.last = last
 		downloadLimit = configuration.downloadLimit; uploadLimit = configuration.uploadLimit
+		peerID = owner.peerID; trackerKey = ClientIdentity.makeTrackerKey()
 		trackerBaseline = TrackerCounters(uploaded: last.storage.uploaded, downloaded: last.storage.downloaded, left: 0, corrupt: last.storage.corruptBytes, redundant: last.storage.redundantBytes)
 	}
 }
@@ -117,7 +120,7 @@ public actor TorrentSession {
 		routerMappingRoutes: (@Sendable () async throws -> [RouterMappingRoute])? = nil, storageEvent: @escaping @Sendable (String, StorageEvent) -> Void = { _, _ in }) {
 		self.readPolicy = readPolicy; repository = TransferRepository(root: storage); self.configuration = configuration; self.resources = resources; budget = TCPPeerBudget(limit: maximumPeers)
 		self.loopbackOnly = loopbackOnly; self.clock = clock
-		let native = httpTracker == nil ? NetworkHTTPTransport(clock: clock, addressFilter: configuration.addressFilter) : nil
+		let native = httpTracker == nil ? NetworkHTTPTransport(clock: clock, addressFilter: configuration.addressFilter, userAgent: configuration.identity.userAgent) : nil
 		nativeTrackerTransport = native
 		self.httpTracker = httpTracker ?? HTTPTrackerClient(transport: native!)
 		self.webSeedTransport = webSeedTransport
@@ -125,12 +128,15 @@ public actor TorrentSession {
 		self.localDiscoveryFactory = localDiscoveryFactory
 		self.routerMappingRoutes = routerMappingRoutes
 		self.storageEvent = storageEvent
-		peerID = Data("-BT0001-".utf8) + Data((0..<12).map { _ in UInt8.random(in: 0...255) })
+		peerID = configuration.identity.makePeerID()
 	}
 	/// Configure the launch policy before restoring any transfers.
 	public func setRestorePolicy(_ policy: SessionRestorePolicy) throws {
 		guard entries.isEmpty, pendingMagnets.isEmpty else { throw StorageFailure.invalid("restoration already started") }
 		restorePolicy = policy
+	}
+	func peerID(for id: String) -> Data? {
+		entries.first(where: { $0.id == id })?.peerID ?? pendingMagnets.first(where: { $0.id == id })?.peerID
 	}
 	private func scheduleLaunchValidation() {
 		guard !shuttingDown, launchWorker == nil, entries.contains(where: { $0.pendingValidation }) else { return }
@@ -235,8 +241,9 @@ public actor TorrentSession {
 		let prepared = try await repository.prepare(id: id, restore: restore, pending: pending)
 		var owner: ManagedTransfer?
 		do {
+			let transferPeerID = configuration.identity.makePeerID()
 			let managed = try await ManagedTransfer.open(metadata: metadata, destination: destination, stateDirectory: prepared.directory,
-				selected: selected, verificationPolicy: restore && restorePolicy == .trustCompleted ? .trustCompleted : .deferred, readPolicy: readPolicy, configuration: configuration, resources: resources, budget: budget, preparedState: prepared, peerID: peerID, clock: clock, webSeedTransport: webSeedTransport, event: { [weak self, storageEvent] event in
+				selected: selected, verificationPolicy: restore && restorePolicy == .trustCompleted ? .trustCompleted : .deferred, readPolicy: readPolicy, configuration: configuration, resources: resources, budget: budget, preparedState: prepared, peerID: transferPeerID, clock: clock, webSeedTransport: webSeedTransport, event: { [weak self, storageEvent] event in
 					if event == .pieceLayersChanged { Task { await self?.signalExports(id: id) } }
 					else { storageEvent(id, event) }
 				}); owner = managed
@@ -321,8 +328,10 @@ public actor TorrentSession {
 			let entry = try self.entry(id)
 			if !entry.closed { try await self.pauseEntry(entry) }
 			if entry.closed {
+				entry.peerID = self.configuration.identity.makePeerID()
+				entry.trackerKey = ClientIdentity.makeTrackerKey()
 				entry.owner = try await ManagedTransfer.open(metadata: entry.metadata, destination: entry.last.storage.destination,
-					stateDirectory: entry.prepared.directory, readPolicy: self.readPolicy, configuration: self.configuration, resources: self.resources, budget: self.budget, preparedState: entry.prepared, peerID: self.peerID, clock: self.clock, webSeedTransport: self.webSeedTransport, event: { self.storageEvent(id, $0) })
+					stateDirectory: entry.prepared.directory, readPolicy: self.readPolicy, configuration: self.configuration, resources: self.resources, budget: self.budget, preparedState: entry.prepared, peerID: entry.peerID, clock: self.clock, webSeedTransport: self.webSeedTransport, event: { self.storageEvent(id, $0) })
 				await self.observeDiscovery(id: id, owner: entry.owner)
 				entry.closed = false
 			}
@@ -632,7 +641,7 @@ public actor TorrentSession {
 		if !networkChanging {
 			for pending in pendingMagnets {
 				guard pending.running, pending.error.isEmpty, pending.verified == nil, let resolver = pending.resolver else { continue }
-				targets.append(SessionPeerTarget(id: pending.id, hashes: Self.wireHashes(pending.magnet.hashes), owner: .magnet(resolver, peerID: peerID)))
+				targets.append(SessionPeerTarget(id: pending.id, hashes: Self.wireHashes(pending.magnet.hashes), owner: .magnet(resolver, peerID: pending.peerID)))
 			}
 		}
 		do {
@@ -655,7 +664,7 @@ public actor TorrentSession {
 		guard pending.running, pending.error.isEmpty, pending.resolver == nil else { return }
 		if pending.verified != nil { schedulePromotion(pending); return }
 		let id = pending.id, revision = pending.revision, settings = peerSettings, network = network
-		let resolver = SessionMagnetResolver(magnet: pending.magnet, budget: budget, permits: metadataPermits, configuration: configuration, clock: clock, transport: { endpoint in
+		let resolver = SessionMagnetResolver(magnet: pending.magnet, peerID: pending.peerID, budget: budget, permits: metadataPermits, configuration: configuration, clock: clock, transport: { endpoint in
 			if settings?.tcp != false { return nil }
 			guard settings?.utp == true, let network else { throw NetworkFailure.closed }
 			return try await network.transport(for: endpoint)
@@ -673,7 +682,7 @@ public actor TorrentSession {
 		do {
 			let endpoint = try await trackerEndpoint()
 			guard pending.verified == nil else { return }
-			let service = try SessionTracker(magnet: pending.magnet, resolver: resolver, peerID: peerID, port: endpoint.port, preferV2: configuration.preferV2, client: endpoint.client, clock: clock)
+			let service = try SessionTracker(magnet: pending.magnet, resolver: resolver, peerID: pending.peerID, key: pending.trackerKey, port: endpoint.port, preferV2: configuration.preferV2, client: endpoint.client, clock: clock)
 			pending.tracker = service; pending.trackerMessages = [:]; pending.trackerFailure = ""; await service.start()
 		} catch { pending.trackerFailure = error.localizedDescription }
 	}
@@ -835,7 +844,7 @@ public actor TorrentSession {
 		guard entry.tracker == nil, entry.running, !entry.pendingValidation, !entry.closed, !entry.metadata.trackerTiers.isEmpty else { return }
 		do {
 			let endpoint = try await trackerEndpoint(), initial = try await entry.owner.snapshot(), id = entry.id
-			let service = try SessionTracker(metadata: entry.metadata, owner: entry.owner, peerID: peerID, port: endpoint.port, preferV2: configuration.preferV2,
+			let service = try SessionTracker(metadata: entry.metadata, owner: entry.owner, peerID: entry.peerID, key: entry.trackerKey, port: endpoint.port, preferV2: configuration.preferV2,
 				initial: initial, baseline: entry.trackerBaseline, client: endpoint.client, clock: clock) { [weak self] peer in _ = try? await self?.connect(id: id, to: NetworkEndpoint(peer.address, port: peer.port)) }
 			entry.tracker = service; entry.trackerFailure = ""; entry.trackerMessages = [:]; await service.start()
 		} catch { entry.trackerFailure = error.localizedDescription }

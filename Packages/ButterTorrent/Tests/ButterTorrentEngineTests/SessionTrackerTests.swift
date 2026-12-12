@@ -57,6 +57,7 @@ extension NativeSessionTests { @Suite struct SessionTrackerTests {
 			#expect(snapshot.transfers[0].metadata.originalInfo == fixture.metadata.originalInfo)
 			if let udpTracker { try await eventually { await udpTracker.requests.contains { $0.event == 1 } } }
 			else { try await eventually { await tracker.requests.contains { $0.1.event == .completed } } }
+			let transferID = try #require(await session.peerID(for: "magnet"))
 			try await session.close()
 			let hashes = [fixture.metadata.hashes.v1, fixture.metadata.hashes.v2.map { Data($0.prefix(20)) }].compactMap { $0 }
 			if let udpTracker {
@@ -68,8 +69,11 @@ extension NativeSessionTests { @Suite struct SessionTrackerTests {
 					#expect(identity.prefix(3).map(\.event) == [2, 3, 2] && identity.last?.event == 3)
 					#expect((1...2).contains(completions.count) && completions.allSatisfy { $0.event == 1 })
 					#expect(identity.prefix(2).allSatisfy { $0.left == 16_384 && $0.downloaded == 0 })
+					let magnetID = try #require(identity.first?.peerID)
+					#expect(magnetID != transferID && identity.prefix(2).allSatisfy { $0.peerID == magnetID })
+					#expect(identity.dropFirst(2).allSatisfy { $0.peerID == transferID })
 				}
-				#expect(requests.allSatisfy { $0.port == port && $0.source.port == port && $0.peerID == session.peerID })
+				#expect(requests.allSatisfy { $0.port == port && $0.source.port == port && $0.peerID.prefix(8) == ClientIdentity.default.peerIDPrefix })
 			} else {
 				let requests = await tracker.requests.map(\.1)
 				for hash in hashes {
@@ -78,8 +82,11 @@ extension NativeSessionTests { @Suite struct SessionTrackerTests {
 					#expect(identity.prefix(3).map(\.event) == [.started, .stopped, .started] && identity.last?.event == .stopped)
 					#expect((1...2).contains(completions.count) && completions.allSatisfy { $0.event == .completed })
 					#expect(identity.prefix(2).allSatisfy { $0.counters.left == 16_384 && $0.counters.downloaded == 0 })
+					let magnetID = try #require(identity.first?.peerID)
+					#expect(magnetID != transferID && identity.prefix(2).allSatisfy { $0.peerID == magnetID })
+					#expect(identity.dropFirst(2).allSatisfy { $0.peerID == transferID })
 				}
-				#expect(requests.allSatisfy { $0.port == port && $0.peerID == session.peerID })
+				#expect(requests.allSatisfy { $0.port == port && $0.peerID.prefix(8) == ClientIdentity.default.peerIDPrefix && $0.key != nil })
 			}
 			for file in fixture.metadata.inspection.files where !file.pad {
 				#expect(try Data(contentsOf: destination.appendingPathComponent(file.path)) == Data(contentsOf: fixture.source.root.appendingPathComponent("source/" + file.path)))
@@ -197,7 +204,8 @@ extension NativeSessionTests { @Suite struct SessionTrackerTests {
 				try await eventually { await tracker.initialStarted }
 				_ = try await old.connect(id: "transfer", to: NetworkEndpoint("127.0.0.1", port: down.snapshot().network.port))
 			}
-			try await eventually { try await down.snapshot().transfers[0].state.transfer?.peers.contains { $0.peerID == old.peerID } == true }
+			let oldID = try #require(await old.peerID(for: "transfer"))
+			try await eventually { try await down.snapshot().transfers[0].state.transfer?.peers.contains { $0.peerID == oldID } == true }
 			let connected = try await down.snapshot(); #expect(connected.network.peers > 0)
 			if initialFailure { await tracker.releaseInitialFailure() }
 			else { await tracker.failPrimary(true); clock.advance(31) }
@@ -259,8 +267,8 @@ extension NativeSessionTests { @Suite struct SessionTrackerTests {
 			clock.advance(1)
 			try await eventually { await tracker.requests.contains { $0.0.host == "tracker.test" && $0.1.event == .completed } }
 			for _ in 0..<5 { try await down.run(id: "transfer", running: true) }
-			let snapshot = try await down.snapshot(), good = await tracker.requests.filter { $0.0.host == "tracker.test" }
-			#expect(good.first?.1.peerID == down.peerID && good.first?.1.port == snapshot.network.port)
+			let snapshot = try await down.snapshot(), good = await tracker.requests.filter { $0.0.host == "tracker.test" }, downID = try #require(await down.peerID(for: "transfer"))
+			#expect(good.first?.1.peerID == downID && good.first?.1.port == snapshot.network.port && good.first?.1.key != nil)
 			#expect(good.first?.1.counters.left == Int64(fixture.source.bytes.count) && good.last?.1.counters.left == 0)
 			#expect(snapshot.transfers[0].metadata.inspection.private && snapshot.transfers[0].trackers[0].message.contains("fixture failure"))
 			try await down.pause(id: "transfer")
@@ -292,11 +300,11 @@ extension NativeSessionTests { @Suite struct SessionTrackerTests {
 			let down = try await fixture.download(tiers: [["udp://127.0.0.1:\(socket.localEndpoint.port)/announce"]], tracker: RecordingTracker(), clock: ContinuousTransportClock())
 			try await down.run(id: "transfer", running: true)
 			try await eventually { try await down.snapshot().transfers[0].state.transfer?.complete == true }
-			let port = try await down.snapshot().network.port
+			let port = try await down.snapshot().network.port, downID = try #require(await down.peerID(for: "transfer"))
 			try await down.pause(id: "transfer") // Completion is flushed before the stopped event.
 			let requests = await tracker.requests
 			#expect(requests.map(\.event) == [2, 1, 3])
-			#expect(requests.allSatisfy { $0.source.port == port && $0.port == port && $0.peerID == down.peerID })
+			#expect(requests.allSatisfy { $0.source.port == port && $0.port == port && $0.peerID == downID })
 			#expect(await tracker.failure == nil)
 		} catch { await tracker.close(); await fixture.close(); throw error }; await tracker.close(); await fixture.close()
 	}

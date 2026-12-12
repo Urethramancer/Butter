@@ -13,6 +13,9 @@ final class SwiftEngineClient: EngineOperations, @unchecked Sendable {
 	init(storage: URL) {
 		var configuration = TCPTransferConfiguration(); configuration.allowSameIP = false
 		configuration.bandwidthLimits = bandwidth
+		if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+			configuration.identity = ClientIdentity(version: version)
+		}
 		session = TorrentSession(storage: storage, readPolicy: .trustedVerified, configuration: configuration)
 		creation = TorrentCreationWorker(storage: storage) { try TransferRepository.publishCreatedTorrent($0, id: $1, root: storage) }
 	}

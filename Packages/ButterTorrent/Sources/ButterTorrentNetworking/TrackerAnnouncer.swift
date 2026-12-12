@@ -105,7 +105,7 @@ public actor TrackerAnnouncer {
 			for key in keys {
 				do {
 					try Task.checkCancellation()
-					let message = TrackerRequest(infoHash: key.hash, peerID: request.peerID, port: request.port, counters: counters, event: .stopped, trackerID: trackerIDs[key], wantedPeers: 0)
+					let message = TrackerRequest(infoHash: key.hash, peerID: request.peerID, port: request.port, counters: counters, event: .stopped, trackerID: trackerIDs[key], key: request.key, wantedPeers: 0)
 					_ = try await client.announce(to: url, request: message)
 					try Task.checkCancellation(); contacted.remove(key)
 				} catch {
@@ -170,7 +170,7 @@ public actor TrackerAnnouncer {
 	}
 	private func announce(_ counters: TrackerCounters, key: Key) async throws -> TrackerResponse {
 		let event: TrackerEvent? = contacted.contains(key) ? (completionPending && !completed.contains(key) ? .completed : nil) : .started
-		var message = TrackerRequest(infoHash: key.hash, peerID: request.peerID, port: request.port, counters: counters, event: event, trackerID: trackerIDs[key], wantedPeers: request.wantedPeers)
+		var message = TrackerRequest(infoHash: key.hash, peerID: request.peerID, port: request.port, counters: counters, event: event, trackerID: trackerIDs[key], key: request.key, wantedPeers: request.wantedPeers)
 		var response = try await client.announce(to: key.url, request: message)
 		record(response, key: key, event: event); try Task.checkCancellation()
 		if completionPending && event == .started {

@@ -54,16 +54,36 @@ import ButterTorrentMetadata
 	}
 	@Test func localAnnounceRoundTrip() async throws {
 		let body = try trackerBody()
+		let identity = ClientIdentity(version: "0.20.2")
 		let server = try await HTTPFixture.start { input in
-			guard input.target.hasPrefix("/announce?"), input.target.contains("info_hash=%00%01"), input.target.contains("event=started") else { return .init(status: 400) }
+			guard input.target.hasPrefix("/announce?"), input.target.contains("info_hash=%00%01"), input.target.contains("event=started"),
+				input.target.contains("key=deadbeef"), input.headers["user-agent"] == "Butter/0.20.2" else { return .init(status: 400) }
 			return .init(body: body, chunked: true)
 		}
-		var request = trackerRequest(); request.event = .started
+		var request = trackerRequest(); request.event = .started; request.key = "deadbeef"
 		do {
-			let response = try await HTTPTrackerClient().announce(to: server.url.appendingPathComponent("announce"), request: request)
+			let transport = NetworkHTTPTransport(userAgent: identity.userAgent)
+			let response = try await HTTPTrackerClient(transport: transport).announce(to: server.url.appendingPathComponent("announce"), request: request)
 			#expect(response.interval == 60 && response.peers.isEmpty)
 		} catch { await server.stop(); throw error }
 		await server.stop()
+	}
+	@Test func clientIdentityPeerIDAndTrackerKey() throws {
+		let release = ClientIdentity(version: "0.20.2")
+		#expect(release.userAgent == "Butter/0.20.2")
+		#expect(release.extendedClientName == "Butter 0.20.2")
+		#expect(release.versionCode == "0K20")
+		#expect(release.peerIDPrefix == Data("-Bu0K20-".utf8))
+		let first = release.makePeerID(), second = release.makePeerID()
+		#expect(first.count == 20 && second.count == 20 && first != second)
+		#expect(first.prefix(8) == Data("-Bu0K20-".utf8))
+		#expect(HTTPURL.encode(first) == String(decoding: first, as: UTF8.self))
+		let key = ClientIdentity.makeTrackerKey()
+		#expect(key.count == 8 && key.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) })
+		let sanitised = ClientIdentity(name: "Bad\r\nName", code: "BAD", version: "1.2.3")
+		#expect(sanitised.name == "Butter" && sanitised.code == "Bu" && sanitised.versionCode == "1230")
+		var badKey = trackerRequest(); badKey.key = "bad key!"
+		#expect(throws: HTTPServiceError.self) { try badKey.url(for: URL(string: "https://tracker.invalid/announce")!) }
 	}
 }
 

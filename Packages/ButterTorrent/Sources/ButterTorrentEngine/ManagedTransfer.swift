@@ -24,7 +24,7 @@ public actor ManagedTransfer {
 	private let resources: TransferResources
 	private let budget: TCPPeerBudget?
 	private let clock: any TransportClock
-	private let peerID: Data
+	public nonisolated let peerID: Data
 	private let webClient: WebSeedClient
 	private let nativeWebTransport: NetworkHTTPTransport?
 	private let commands = TransferPermits(1)
@@ -45,7 +45,7 @@ public actor ManagedTransfer {
 		self.metadata = metadata; self.storage = storage; self.configuration = configuration
 		self.resources = resources; self.budget = budget; self.clock = clock
 		self.peerID = peerID
-		let native = webSeedTransport == nil ? NetworkHTTPTransport(clock: clock, addressFilter: configuration.addressFilter) : nil
+		let native = webSeedTransport == nil ? NetworkHTTPTransport(clock: clock, addressFilter: configuration.addressFilter, userAgent: configuration.identity.userAgent) : nil
 		nativeWebTransport = native
 		webClient = WebSeedClient(transport: webSeedTransport ?? native!, clock: clock, maximumBytes: TCPTransfer.webSeedMaximumBytes)
 	}
@@ -53,7 +53,7 @@ public actor ManagedTransfer {
 		verificationPolicy: StorageVerificationPolicy = .deferred, readPolicy: StorageReadPolicy = .strict, configuration: TCPTransferConfiguration = .init(), resources: TransferResources = .shared,
 		budget: TCPPeerBudget? = nil, preparedState: PreparedTransferState? = nil, peerID: Data? = nil, clock: any TransportClock = ContinuousTransportClock(), webSeedTransport: (any HTTPTransport)? = nil, event: @escaping @Sendable (StorageEvent) -> Void = { _ in }) async throws -> ManagedTransfer {
 		try configuration.validate()
-		let identity = peerID ?? Data("-BT0001-".utf8) + Data((0..<12).map { _ in UInt8.random(in: 0...255) })
+		let identity = peerID ?? configuration.identity.makePeerID()
 		guard identity.count == 20 else { throw PeerFailure.invalid("peer identifier") }
 		let storage = try await TorrentStorage.open(metadata: metadata, destination: destination, stateDirectory: stateDirectory, selected: selected, preparedState: preparedState,
 			checkpointPolicy: .managed, verificationPolicy: verificationPolicy, readPolicy: readPolicy, checkpointClock: TransferCheckpointClock(clock: clock), event: event)

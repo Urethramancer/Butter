@@ -52,7 +52,7 @@ extension NativeSessionTests { @Suite struct SessionPeerTests {
 				for version in 1...3 {
 					let transfer = snapshot.transfers[version - 1], peer = try #require(transfer.state.transfer?.peers.first { $0.peerID != nil })
 					#expect(peer.transport == (tcp ? .tcp : .utp) && peer.encryption == (encrypted ? .rc4 : .plaintext))
-					#expect(peer.peerID == seed.peerID)
+					#expect(await seed.peerID(for: transfer.id) == peer.peerID)
 					for file in transfer.metadata.inspection.files where !file.pad {
 						let original = fixture.variants[version - 1].root.appendingPathComponent("source").appendingPathComponent(file.path)
 						#expect(try Data(contentsOf: transfer.state.storage.destination.appendingPathComponent(file.path)) == Data(contentsOf: original))
@@ -107,7 +107,8 @@ extension NativeSessionTests { @Suite struct SessionPeerTests {
 			await #expect(throws: PeerFailure.invalid("blocked peer")) { try await seed.connect(id: "v1", to: NetworkEndpoint("127.0.0.1", port: down.snapshot().network.port)) }
 			try await eventually { try await down.snapshot().transfers[0].state.transfer?.peers.isEmpty == true }
 			try await seed.setBlocklist([]); _ = try await down.connect(id: "v1", to: endpoint)
-			try await eventually { try await seed.snapshot().transfers[0].state.transfer?.peers.contains { $0.peerID == down.peerID } == true }
+			let downID = try #require(await down.peerID(for: "v1"))
+			try await eventually { try await seed.snapshot().transfers[0].state.transfer?.peers.contains { $0.peerID == downID } == true }
 		} catch { await fixture.close(); throw error }; await fixture.close()
 	}
 }
