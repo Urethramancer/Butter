@@ -3,6 +3,7 @@ import Foundation
 @MainActor final class FakeEngine: EngineOperations, @unchecked Sendable {
 	var commands: [String] = []
 	var bandwidth: [String: Int] = [:]
+	var moves: [(id: String, destination: String)] = []
 	var addFailure = false
 	var holdSnapshot = false
 	var holdShutdown = false
@@ -16,6 +17,7 @@ import Foundation
 	func perform(_ command: String, _ payload: [String: Any]) async throws -> Data {
 		commands.append(command)
 		if command == "bandwidth" { bandwidth = payload as? [String: Int] ?? [:] }
+		if command == "move", let id = payload["id"] as? String, let destination = payload["destination"] as? String { moves.append((id, destination)) }
 		if command == "shutdown", holdShutdown { await wait() }
 		if command == "add" && addFailure { throw CocoaError(.fileReadNoPermission) }
 		await Task.yield()
@@ -60,6 +62,16 @@ enum StoreRegressionTests {
 		await store.settingsChanged(from: previous)
 		let updated = try await StateStorage(root: root).load().preferences
 		try check(updated == store.preferences && engine.bandwidth == ["downloadLimit": 0, "uploadLimit": 1_250_000], "Editing a cap updates the live engine and persists both directions")
+		let movedFolder = root.appendingPathComponent("external-drive")
+		await store.move(["restored"], to: movedFolder)
+		let persistedMoved = try await StateStorage(root: root).load().transfers.first { $0.id == "restored" }
+		try check(engine.moves.count == 1 && engine.moves[0].id == "restored" && engine.moves[0].destination == movedFolder.standardizedFileURL.path, "Manual move sends move command with standardised destination")
+		try check(store.record("restored")?.destination == movedFolder.standardizedFileURL.path && store.record("restored")?.moved == true && persistedMoved?.destination == movedFolder.standardizedFileURL.path && persistedMoved?.moved == true, "Manual move updates and persists transfer destination")
+		let multiFile = TransferSnapshot(id: "m", name: "Album", state: "Seeding", error: "", path: "/tmp/downloads", down: 0, up: 0, total: 2, wanted: 2, done: 2, verified: 2, uploaded: 0, eta: "", complete: true, metadata: true, private: false, demand: false, hashes: [], pieces: [], files: [TransferFile(index: 0, path: "Album/01.flac", original: "Album/01.flac", size: 1, done: 1, selected: true, pad: false), TransferFile(index: 1, path: "Album/Sub/02.flac", original: "Album/Sub/02.flac", size: 1, done: 1, selected: true, pad: false)], trackers: [], peers: [])
+		try check(TransferStore.revealTarget(for: multiFile, exists: { $0 == "/tmp/downloads/Album" }).path == "/tmp/downloads/Album", "Multi-file reveal selects top-level torrent folder")
+		try check(TransferStore.revealTarget(for: multiFile, exists: { _ in false }).path == "/tmp/downloads", "Missing payload falls back to destination folder")
+		let singleFile = TransferSnapshot(id: "s", name: "movie.mkv", state: "Seeding", error: "", path: "/tmp/downloads", down: 0, up: 0, total: 1, wanted: 1, done: 1, verified: 1, uploaded: 0, eta: "", complete: true, metadata: true, private: false, demand: false, hashes: [], pieces: [], files: [TransferFile(index: 0, path: "movie.mkv", original: "movie.mkv", size: 1, done: 1, selected: true, pad: false)], trackers: [], peers: [])
+		try check(TransferStore.revealTarget(for: singleFile, exists: { $0 == "/tmp/downloads/movie.mkv" }).path == "/tmp/downloads/movie.mkv", "Single-file reveal selects the file in its destination folder")
 		let failedEngine = FakeEngine(); failedEngine.addFailure = true
 		let failedRestore = TransferStore(root: root, engine: failedEngine, automaticPolling: false, allowsSystemIntegration: false)
 		await failedRestore.start(); await failedRestore.refresh()

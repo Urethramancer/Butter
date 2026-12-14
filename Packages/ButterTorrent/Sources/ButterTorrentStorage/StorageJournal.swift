@@ -201,7 +201,24 @@ extension StorageState {
 			try finishSystemTrash(&journal, check: check)
 		}
 		pruneRenamedDirectories(journal)
+		pruneMovedDirectories(journal)
 		try finishOperation()
+	}
+	private func pruneMovedDirectories(_ journal: StorageJournal) {
+		guard journal.before.destination != journal.after.destination, journal.trashStaged == nil,
+			let source = try? StorageDirectory(URL(fileURLWithPath: journal.before.destination), create: false),
+			let identity = try? source.identity() else { return }
+		var obsolete: Set<String> = []
+		for entry in journal.entries where entry.removeSource && entry.sourceRoot == journal.before.destination &&
+			entry.destinationRoot == journal.after.destination && identity.sameFile(entry.sourceDirectory) {
+			var parent = (entry.source as NSString).deletingLastPathComponent
+			while !parent.isEmpty, obsolete.insert(parent).inserted {
+				parent = (parent as NSString).deletingLastPathComponent
+			}
+		}
+		for path in obsolete.sorted(by: { $0.utf8.count > $1.utf8.count }) {
+			source.pruneEmptyDirectory(path)
+		}
 	}
 	private func pruneRenamedDirectories(_ journal: StorageJournal) {
 		guard journal.before.destination == journal.after.destination, journal.trashStaged == nil,

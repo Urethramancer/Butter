@@ -38,7 +38,7 @@ struct TorrentInspector: View {
 				LabeledContent("Priority", value: store.priority(for: torrent).label + (store.record(torrent.id)?.priority == nil ? " (group)" : ""))
 				if let added = store.record(torrent.id)?.added { LabeledContent("Added", value: added.formatted(date: .abbreviated, time: .shortened)) }
 			}
-			Section("Location") { Text(torrent.path).font(.caption).textSelection(.enabled); Button("Reveal in Finder") { store.reveal(torrent) }.help("Show this transfer’s files in Finder."); if store.record(torrent.id)?.moveFailed == true { Button("Retry Completion Move") { Task { await store.retryMove(torrent) } }.help("Retry moving data to the completed-download destination.") } }
+			Section("Location") { Text(torrent.path).font(.caption).textSelection(.enabled); Button("Reveal in Finder") { store.reveal(torrent) }.help("Show this transfer’s files in Finder."); Button("Move Data…") { store.chooseMoveDestination([torrent.id]) }.help("Move this transfer’s data to another folder or drive."); if store.record(torrent.id)?.moveFailed == true { Button("Retry Completion Move") { Task { await store.retryMove(torrent) } }.help("Retry moving data to the completed-download destination.") } }
 			Section("Identity") { ForEach(torrent.hashes, id: \.self) { Text($0).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }; LabeledContent("Private", value: torrent.private ? "Yes" : "No"); Button("Copy Magnet Link") { Task { await store.copyMagnet(torrent.id) } }.disabled(!torrent.metadata).help("Copy this torrent’s magnet link to the clipboard."); Button("Export Torrent…") { store.export(torrent) }.disabled(!torrent.metadata).help("Save a torrent file with its original swarm identity.") }
 		}.formStyle(.grouped)
 	}

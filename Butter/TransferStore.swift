@@ -347,7 +347,27 @@ struct AddRequest: Identifiable {
 		guard !ids.isEmpty else { return }
 		Task { await remove(ids, trash: true) }
 	}
-	func reveal(_ torrent: TransferSnapshot) { let files = torrent.files.filter { !$0.pad }.map { URL(fileURLWithPath: torrent.path).appendingPathComponent($0.path) }; NSWorkspace.shared.activateFileViewerSelecting(files.isEmpty ? [URL(fileURLWithPath: torrent.path)] : files) }
+	nonisolated static func revealTarget(for torrent: TransferSnapshot, exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }) -> URL {
+		let destination = URL(fileURLWithPath: torrent.path)
+		if let folder = torrent.localRootFolder {
+			let candidate = destination.appendingPathComponent(folder)
+			if exists(candidate.path) { return candidate }
+		}
+		let payload = torrent.files.filter { !$0.pad }
+		if payload.count == 1, let file = payload.first {
+			let candidate = destination.appendingPathComponent(file.path)
+			if exists(candidate.path) { return candidate }
+		}
+		return destination
+	}
+	func reveal(_ torrent: TransferSnapshot) {
+		let target = Self.revealTarget(for: torrent)
+		if target.standardizedFileURL.path == URL(fileURLWithPath: torrent.path).standardizedFileURL.path {
+			NSWorkspace.shared.open(target)
+		} else {
+			NSWorkspace.shared.activateFileViewerSelecting([target])
+		}
+	}
 	func copyMagnet(_ id: String) async {
 		do { let value = try JSONSerialization.jsonObject(with: await engine.perform("magnet", ["id": id])) as? [String: String]; NSPasteboard.general.clearContents(); NSPasteboard.general.setString(value?["magnet"] ?? "", forType: .string) } catch { report(error) }
 	}
@@ -473,6 +493,48 @@ struct AddRequest: Identifiable {
 		guard !preferences.finalFolder.isEmpty else { error = "Choose a completed-download destination in Transfers settings."; return }
 		moving.insert(torrent.id)
 		do { _ = try await engine.perform("move", ["id": torrent.id, "destination": preferences.finalFolder]) } catch { moving.remove(torrent.id); report(error) }
+	}
+	func chooseMoveDestination(_ ids: Set<String>) {
+		guard !shuttingDown else { return }
+		let valid = Set(ids.filter { record($0) != nil && restoreFailures[$0] == nil && !moving.contains($0) })
+		guard !valid.isEmpty else { return }
+		let panel = NSOpenPanel()
+		panel.title = valid.count == 1 ? "Move Torrent Data" : "Move \(valid.count) Transfers"
+		panel.prompt = "Move"
+		panel.canChooseFiles = false
+		panel.canChooseDirectories = true
+		panel.canCreateDirectories = true
+		panel.allowsMultipleSelection = false
+		let paths = Set(valid.compactMap { id in transfers.first(where: { $0.id == id })?.path ?? record(id)?.destination }.filter { !$0.isEmpty })
+		if paths.count == 1, let current = paths.first {
+			panel.directoryURL = URL(fileURLWithPath: current)
+		}
+		panel.begin { response in
+			guard response == .OK, let url = panel.url else { return }
+			Task { @MainActor in await self.move(valid, to: url) }
+		}
+	}
+	func move(_ ids: Set<String>, to destination: URL) async {
+		guard !shuttingDown else { return }
+		let target = destination.standardizedFileURL.path
+		activeOperations += 1; defer { activeOperations -= 1 }
+		for id in ids.sorted() {
+			guard record(id) != nil, restoreFailures[id] == nil, !moving.contains(id) else { continue }
+			moving.insert(id); defer { moving.remove(id) }
+			do {
+				_ = try await engine.perform("move", ["id": id, "destination": target])
+				decisions[id] = nil
+				if let index = records.firstIndex(where: { $0.id == id }) {
+					records[index].destination = target
+					records[index].moved = true
+					records[index].moveFailed = false
+				}
+				if let index = transfers.firstIndex(where: { $0.id == id }) {
+					transfers[index].path = target
+				}
+				await persist()
+			} catch { report(error) }
+		}
 	}
 	func create(source: String, trackers: [String], isPrivate: Bool, start: Bool) async -> Bool {
 		guard !shuttingDown && !creating else { return false }

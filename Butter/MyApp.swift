@@ -35,6 +35,7 @@ import AppKit
 				Button("Start Selected") { Task { await store.setRunning(store.selection, running: true) } }.disabled(store.selection.isEmpty)
 				Button("Pause Selected") { Task { await store.setRunning(store.selection, running: false) } }.disabled(store.selection.isEmpty)
 				Button("Force Start Selected") { Task { await store.setRunning(store.selection, running: true, force: true) } }.disabled(store.selection.isEmpty)
+				Divider(); Button("Move Data…") { store.chooseMoveDestination(store.selection) }.disabled(store.selection.isEmpty)
 				Divider(); Button("Remove Selected") { Task { await store.remove(store.selection, trash: false) } }.disabled(store.selection.isEmpty)
 				Button("Remove and Delete Data…", role: .destructive) { store.confirmRemoval(store.selection) }.disabled(store.selection.isEmpty)
 			}
