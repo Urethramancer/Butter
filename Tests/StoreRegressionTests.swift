@@ -6,6 +6,7 @@ import Foundation
 	var moves: [(id: String, destination: String)] = []
 	var snapshotTransfers: [TransferSnapshot] = []
 	var addFailure = false
+	var removeFailure = false
 	var holdSnapshot = false
 	var holdShutdown = false
 	var cleanShutdownEligible = true
@@ -21,6 +22,7 @@ import Foundation
 		if command == "move", let id = payload["id"] as? String, let destination = payload["destination"] as? String { moves.append((id, destination)) }
 		if command == "shutdown", holdShutdown { await wait() }
 		if command == "add" && addFailure { throw CocoaError(.fileReadNoPermission) }
+		if command == "remove" && removeFailure { throw CocoaError(.fileNoSuchFile) }
 		await Task.yield()
 		if command == "add" { return try JSONSerialization.data(withJSONObject: ["id": payload["id"]!, "duplicate": false]) }
 		if command == "shutdown" { return try JSONSerialization.data(withJSONObject: ["cleanShutdownEligible": cleanShutdownEligible]) }
@@ -44,10 +46,12 @@ enum StoreRegressionTests {
 		try corrupt.write(to: url)
 		let damaged = TransferStore(root: root, engine: FakeEngine(), automaticPolling: false, allowsSystemIntegration: false)
 		await damaged.start()
-		try check(!damaged.ready && damaged.error != nil, "Invalid saved state is reported")
+		let backups = try fm.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix("state.json.corrupt-") }
+		try check(damaged.ready && damaged.error != nil && backups.count == 1, "Invalid saved state is rejected, backed up, and reset to defaults")
+		let backedUp = try Data(contentsOf: root.appendingPathComponent(backups[0]))
+		try check(backedUp == corrupt, "Corrupt saved state backup preserves original bytes")
 		let stopped = await damaged.shutdown()
-		let retained = try Data(contentsOf: url)
-		try check(!stopped && retained == corrupt, "Shutdown must retain unreadable saved state")
+		try check(stopped, "Store started from rejected corrupt state shuts down cleanly")
 		var saved = SavedState()
 		saved.preferences.downloadLimit = 62_500_000
 		saved.transfers = [TransferRecord(id: "restored", source: "magnet:?xt=test", destination: root.path)]
@@ -94,6 +98,12 @@ enum StoreRegressionTests {
 		try check(failedRestore.transfers.count == 1 && !failedRestore.transfers[0].error.isEmpty, "Failed restoration remains visible and actionable")
 		await failedRestore.remove(["restored"], trash: false)
 		try check(failedRestore.records.isEmpty && !failedEngine.commands.contains("remove"), "Failed restoration can be removed without touching data")
+		try await StateStorage(root: root).save(saved)
+		let brokenRemoveEngine = FakeEngine(); brokenRemoveEngine.removeFailure = true
+		let brokenRemove = TransferStore(root: root, engine: brokenRemoveEngine, automaticPolling: false, allowsSystemIntegration: false)
+		await brokenRemove.start()
+		await brokenRemove.remove(["restored"], trash: false)
+		try check(brokenRemove.records.isEmpty, "Plain Remove detaches transfer even when engine remove throws")
 		try await StateStorage(root: root).save(saved)
 		await store.checkPort()
 		try check(store.portStatus.contains("isolated"), "Test configuration stubs external port checks")

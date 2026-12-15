@@ -369,13 +369,12 @@ public actor TransferRepository {
 		catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return nil }
 	}
 	private static func validCheckpointPath(_ path: String) -> Bool {
-		if ["metadata.torrent", "checkpoint.plist", "hashes.plist", "storage.lock", "unwanted"].contains(path) { return true }
+		if ["metadata.torrent", "checkpoint.plist", "hashes.plist", "operation.plist", "storage.lock", "unwanted"].contains(path) { return true }
 		let parts = path.split(separator: "/", omittingEmptySubsequences: false)
 		return parts.count == 2 && parts[0] == "unwanted" && !parts[1].isEmpty && parts[1].utf8.count <= 255 && parts[1].utf8.allSatisfy { (48...57).contains($0) }
 	}
 	private static func checkpointFiles(_ child: StorageDirectory) throws -> [String: FileStamp] {
 		let names = try child.names()
-		guard !names.contains("operation.plist") else { throw StorageFailure.recoveryRequired("recover the filesystem journal before forgetting state") }
 		guard names.allSatisfy({ !$0.contains("/") && validCheckpointPath($0) }) else { throw StorageFailure.recoveryRequired("unrecognised files in native state were retained") }
 		var files: [String: FileStamp] = [:]
 		for name in names where name != "unwanted" { files[name] = try child.inspect(name) }

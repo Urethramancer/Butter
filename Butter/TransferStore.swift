@@ -88,11 +88,25 @@ struct AddRequest: Identifiable {
 		self.allowsSystemIntegration = allowsSystemIntegration
 		self.now = now
 	}
+	private static func isCorruptSavedState(_ error: Error) -> Bool {
+		if error is DecodingError { return true }
+		let nsError = error as NSError
+		return nsError.domain == "Butter.Storage" && (nsError.code == 2 || nsError.code == 3)
+	}
 	func start() async {
 		guard !ready && !starting && !shuttingDown else { return }
 		starting = true; defer { starting = false }
 		do {
-			let saved = try await storage.load(); preferences = saved.preferences; records = saved.transfers; watchedImports = saved.watchedImports
+			let saved: SavedState
+			do {
+				saved = try await storage.load()
+			} catch where Self.isCorruptSavedState(error) {
+				let backup = await storage.backupCorruptState()
+				saved = SavedState()
+				let suffix = backup.map { " A backup was saved to \($0.lastPathComponent)." } ?? ""
+				reportMessage("Saved preferences were invalid and reset to defaults.\(suffix)", key: "state-load", title: "Saved State", dismissible: true)
+			}
+			preferences = saved.preferences; records = saved.transfers; watchedImports = saved.watchedImports
 			var launchState = saved; launchState.cleanShutdown = false
 			try await storage.save(launchState)
 			loadedState = true
@@ -264,9 +278,14 @@ struct AddRequest: Identifiable {
 			let stopped = scheduler.stoppedSeeds(idleObservations, idleMinutes: preferences.idleMinutes)
 			for id in stopped { if let index = records.firstIndex(where: { $0.id == id }) { records[index].wanted = false; records[index].force = false } }
 			for i in observations.indices where stopped.contains(observations[i].id) { observations[i].wanted = false }
+			let activeStorageOps = Set(transfers.filter { renaming.contains($0.id) || moving.contains($0.id) || $0.state == "Renaming" || $0.state == "Moving" }.map(\.id))
 			let next = scheduler.schedule(observations, downloads: preferences.activeDownloads, seeds: preferences.activeSeeds)
 			var updatedDecisions = next
 			for (id, decision) in next where decisions[id] != decision {
+				if activeStorageOps.contains(id) {
+					updatedDecisions[id] = decisions[id]
+					continue
+				}
 				do {
 					_ = try await engine.perform("run", ["id": id, "running": decision.running, "downloadLimit": decision.downloadLimit, "uploadLimit": decision.uploadLimit])
 					clearIssue("run:\(id)")
@@ -409,18 +428,25 @@ struct AddRequest: Identifiable {
 			guard !removing.contains(id), let original = record(id) else { continue }
 			removing.insert(id); defer { removing.remove(id) }
 			do {
-				if restoreFailures[id] == nil || trash { _ = try await engine.perform("remove", ["id": id, "trash": trash, "retainState": true]) }
+				if restoreFailures[id] == nil || trash {
+					if trash {
+						_ = try await engine.perform("remove", ["id": id, "trash": true, "retainState": true])
+					} else {
+						do { _ = try await engine.perform("remove", ["id": id, "trash": false, "retainState": true]) }
+						catch { report(error, key: "remove:\(id)", title: transferLabel(id), dismissible: true) }
+					}
+				}
 				let index = records.firstIndex { $0.id == id } ?? records.count
 				restoreFailures[id] = nil; records.removeAll { $0.id == id }; transfers.removeAll { $0.id == id }; selection.remove(id); decisions[id] = nil; clearIssues(forTransfer: id)
 				if await persist() {
-					_ = try await engine.perform("forget", ["id": id])
+					_ = try? await engine.perform("forget", ["id": id])
 				} else {
 					var retained = original; retained.wanted = false; retained.force = false
 					records.insert(retained, at: min(index, records.count))
 					restoreFailures[id] = "Removal could not be saved. Metadata was retained. Start to restore this transfer, or retry removal after checking disk access."
 				}
 			}
-			catch { report(error) }
+			catch { report(error, key: "remove:\(id)", title: transferLabel(id), transferID: id) }
 		}
 	}
 	func confirmRemoval(_ ids: Set<String>) {
@@ -493,8 +519,9 @@ struct AddRequest: Identifiable {
 			}
 			guard let index = records.firstIndex(where: { $0.id == id }) else { return }
 			records[index].name = name
+			clearIssue("rename:\(id)")
 			await persist()
-		} catch { report(error) }
+		} catch { report(error, key: "rename:\(id)", title: transferLabel(id), transferID: id) }
 	}
 	func renamePath(_ path: String, torrent: TransferSnapshot) {
 		guard !shuttingDown, !renaming.contains(torrent.id) else { return }
@@ -515,7 +542,8 @@ struct AddRequest: Identifiable {
 			do {
 				guard let torrent = transfers.first(where: { $0.id == target.torrentID }) else { return }
 				try await renameLocalPath(target.path, to: localName(value), torrent: torrent)
-			} catch { report(error) }
+				clearIssue("rename:\(target.torrentID)")
+			} catch { report(error, key: "rename:\(target.torrentID)", title: transferLabel(target.torrentID), transferID: target.torrentID) }
 		}
 	}
 	private func localName(_ value: String) throws -> String {

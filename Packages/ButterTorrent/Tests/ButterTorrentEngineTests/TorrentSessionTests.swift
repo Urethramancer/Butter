@@ -3,7 +3,7 @@ import Darwin
 import Testing
 import ButterTorrentMetadata
 import ButterTorrentNetworking
-import ButterTorrentStorage
+@testable import ButterTorrentStorage
 @testable import ButterTorrentEngine
 
 extension NativeSessionTests { @Suite struct TorrentSessionTests {
@@ -221,6 +221,41 @@ extension NativeSessionTests { @Suite struct TorrentSessionTests {
 			#expect(seenA.client == "Butter 0.20.2" && seenB.client == "Butter 0.20.2")
 			try await cleanup(session); await first.close(); await second.close()
 		} catch { try? await cleanup(session); await first.close(); await second.close(); throw error }
+	}
+	@Test func pendingJournalAllowsRemoveAndRecheckRecovery() async throws {
+		try await withSession { fixture, session, library, source in
+			let destination = fixture.root.appendingPathComponent("source")
+			_ = try await session.add(id: "transfer", source: source, destination: destination)
+			try await session.save(id: "transfer")
+			_ = try await session.remove(id: "transfer", retainState: true)
+			let names = try FileManager.default.contentsOfDirectory(atPath: library.path)
+			let state = library.appendingPathComponent(try #require(names.first { $0.hasPrefix(".native-") }))
+			let checkpoint = try PropertyListDecoder().decode(StorageCheckpoint.self, from: Data(contentsOf: state.appendingPathComponent("checkpoint.plist")))
+			let journal = StorageJournal(before: checkpoint, after: checkpoint, entries: [])
+			try journal.encoded().write(to: state.appendingPathComponent("operation.plist"))
+
+			let reopened = TorrentSession(storage: library, configuration: plainTransferConfiguration())
+			do {
+				_ = try await reopened.add(id: "transfer", source: source, destination: destination, restore: true)
+				let pending = try #require(await reopened.snapshot().transfers.first)
+				#expect(pending.state.storage.needsRecovery)
+				// Verify Local Data recovers a pending journal before validating pieces.
+				try await reopened.recheck(id: "transfer")
+				let recovered = try #require(await reopened.snapshot().transfers.first)
+				#expect(!recovered.state.storage.needsRecovery && recovered.error.isEmpty)
+
+				// Plain Remove (trash: false) must always succeed even when a journal is pending.
+				try await reopened.close()
+				try journal.encoded().write(to: state.appendingPathComponent("operation.plist"))
+				let removing = TorrentSession(storage: library, configuration: plainTransferConfiguration())
+				_ = try await removing.add(id: "transfer", source: source, destination: destination, restore: true)
+				#expect(try #require(await removing.snapshot().transfers.first).state.storage.needsRecovery)
+				_ = try await removing.remove(id: "transfer", trash: false)
+				#expect(try await removing.snapshot().transfers.isEmpty)
+				#expect(FileManager.default.fileExists(atPath: destination.appendingPathComponent("bundle/a").path))
+				try await removing.close()
+			} catch { try? await reopened.close(); throw error }
+		}
 	}
 	private func withSession(_ body: (TransferFixture, TorrentSession, URL, URL) async throws -> Void) async throws {
 		let fixture = try TransferFixture(), library = fixture.root.appendingPathComponent("library"), source = fixture.root.appendingPathComponent("input.torrent")

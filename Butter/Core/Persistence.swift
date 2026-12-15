@@ -4,6 +4,10 @@ import Darwin
 protocol StatePersisting: Sendable {
 	func load() async throws -> SavedState
 	func save(_ state: SavedState) async throws
+	func backupCorruptState() async -> URL?
+}
+extension StatePersisting {
+	func backupCorruptState() async -> URL? { nil }
 }
 // All disk access is isolated from the UI actor; atomic replacement keeps the previous state on failure.
 actor StateStorage: StatePersisting {
@@ -17,6 +21,13 @@ actor StateStorage: StatePersisting {
 		let state = try JSONDecoder().decode(SavedState.self, from: Data(contentsOf: url))
 		try validate(state)
 		return state
+	}
+	func backupCorruptState() -> URL? {
+		let url = root.appendingPathComponent("state.json")
+		guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+		let backup = root.appendingPathComponent("state.json.corrupt-\(UUID().uuidString)")
+		do { try FileManager.default.moveItem(at: url, to: backup); return backup }
+		catch { return nil }
 	}
 	func save(_ state: SavedState) throws {
 		try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

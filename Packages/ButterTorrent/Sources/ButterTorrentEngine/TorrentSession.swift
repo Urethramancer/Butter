@@ -470,9 +470,17 @@ public actor TorrentSession {
 				self.stopExports(id: id)
 				entry.running = false; try await self.refreshRouting()
 				if !entry.closed {
-					try await self.pauseEntry(entry)
-					if trash { entry.receipts = try await entry.owner.trash(directory: trashDirectory) }
-					entry.last = try await entry.owner.snapshot(); try await entry.owner.close(); entry.closed = true
+					if trash {
+						try await self.pauseEntry(entry)
+						entry.receipts = try await entry.owner.trash(directory: trashDirectory)
+						entry.last = try await entry.owner.snapshot()
+						try await entry.owner.close()
+					} else {
+						try? await self.pauseEntry(entry)
+						if let latest = try? await entry.owner.snapshot() { entry.last = latest }
+						try await entry.owner.close(allowPendingJournal: true)
+					}
+					entry.closed = true
 				}
 				if !retainState { try await self.repository.discard(id: id) }
 				self.entries.removeAll { $0.id == id }; try await self.refreshRouting(); return entry.receipts

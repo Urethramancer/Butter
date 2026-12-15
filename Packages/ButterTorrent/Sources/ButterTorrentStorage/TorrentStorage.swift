@@ -64,12 +64,16 @@ public actor TorrentStorage {
 			state.record.downloaded = downloaded; state.record.uploaded = uploaded; try state.save()
 		} } catch { armCheckpointTimer(deadline); throw error }
 	}
-	public func shutdown() async throws {
+	public func shutdown(allowPendingJournal: Bool = false) async throws {
 		closing = true; await drainCheckpointTimer()
 		do { try await worker.run { [state] _ in
 			if state.closed { return }
-			guard !state.hasJournal else { throw StorageFailure.recoveryRequired("a filesystem operation is pending") }
-			try state.save(); state.closed = true; state.closeOpenWriteFiles(); state.releaseScratch(); state.coordinator.release(state.owner); state.lease.release()
+			if state.hasJournal {
+				guard allowPendingJournal else { throw StorageFailure.recoveryRequired("a filesystem operation is pending") }
+			} else {
+				try state.save()
+			}
+			state.closed = true; state.closeOpenWriteFiles(); state.releaseScratch(); state.coordinator.release(state.owner); state.lease.release()
 		}; shutdownCompleted = true } catch { closing = shutdownCompleted; throw error }
 	}
 	deinit { checkpointTimer?.cancel() }

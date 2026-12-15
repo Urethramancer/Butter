@@ -9,7 +9,7 @@ extension TorrentStorage {
 	public func rename(_ changes: [Int: String]) async throws {
 		try await flush()
 		try await worker.run(bulk: true) { [state] cancellation in
-			try state.ready(); var after = state.record
+			try state.ready(); state.closeOpenWriteFiles(); var after = state.record
 			for (index, path) in changes {
 				guard state.layout.files.indices.contains(index), !state.layout.files[index].pad else { throw StorageFailure.invalid("rename index") }
 				_ = try StorageLayout.components(path); after.paths[index] = path
@@ -25,7 +25,7 @@ extension TorrentStorage {
 	public func move(to destination: URL) async throws {
 		try await flush()
 		try await worker.run(bulk: true) { [state] cancellation in
-			try state.ready(); let target = try StorageDirectory(destination)
+			try state.ready(); state.closeOpenWriteFiles(); let target = try StorageDirectory(destination)
 			if target.url == state.payload.url { return }
 			var after = state.record; after.destination = target.url.path
 			var entries: [StorageJournal.Entry] = []
@@ -38,7 +38,7 @@ extension TorrentStorage {
 	public func select(_ selected: [Bool]) async throws {
 		try await flush()
 		try await worker.run(bulk: true) { [state] cancellation in
-			try state.ready()
+			try state.ready(); state.closeOpenWriteFiles()
 			guard selected.count == state.layout.files.count else { throw StorageFailure.invalid("selection count") }
 			var after = state.record, entries: [StorageJournal.Entry] = []
 			for index in selected.indices {
@@ -86,7 +86,7 @@ extension TorrentStorage {
 		}
 		try await flush()
 		return try await worker.run(bulk: true) { [state] cancellation in
-			try state.ready()
+			try state.ready(); state.closeOpenWriteFiles()
 			let target = try StorageDirectory(directory)
 			var entries: [StorageJournal.Entry] = [], after = state.record
 			after.verified = Data(repeating: 0, count: after.verified.count)
@@ -118,9 +118,11 @@ extension StorageState {
 		guard fstat(target.fd, &volume) == 0 else { throw diskError("Cannot inspect target volume") }
 		let parent = (destination as NSString).deletingLastPathComponent
 		let temporary = (parent.isEmpty ? "" : parent + "/") + ".butter-copy-" + UUID().uuidString
+		let copy = !move || original.device != volume.st_dev
+		let digest = copy ? try source.digest(path, check: check) : Data(repeating: 0, count: 32)
 		return StorageJournal.Entry(index: index, sourceRoot: source.url.path, source: path, destinationRoot: target.url.path, destination: destination,
 			sourceDirectory: try source.identity(), targetDirectory: try target.identity(),
-			original: original, digest: try source.digest(path, check: check), copy: !move || original.device != volume.st_dev, removeSource: move,
-			temporary: temporary)
+			original: original, digest: digest, copy: copy, removeSource: move,
+			temporary: temporary, fastRename: copy ? nil : true)
 	}
 }

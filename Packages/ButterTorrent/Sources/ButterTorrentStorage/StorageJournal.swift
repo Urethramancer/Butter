@@ -33,6 +33,8 @@ struct StorageJournal: Codable {
 		let temporary: String
 		var temporaryStamp: FileStamp?
 		var published: FileStamp?
+		var fastRename: Bool?
+		var verifyDigest: Bool { copy || fastRename != true }
 		// The existing durable temporary name also identifies interrupted source cleanup.
 		var claimedSource: String {
 			let parent = (source as NSString).deletingLastPathComponent
@@ -152,9 +154,14 @@ extension StorageState {
 				} else {
 					guard acceptMatchingCopies else { throw StorageFailure.recoveryRequired("copy was published before its receipt; review both paths, then explicitly accept matching copies") }
 				}
-				let checked = try target.checkedDigest(entry.destination, check: check)
-				guard checked.hash == entry.digest else { throw StorageFailure.recoveryRequired("destination content changed") }
-				entry.published = checked.stamp
+				if entry.verifyDigest {
+					let checked = try target.checkedDigest(entry.destination, check: check)
+					guard checked.hash == entry.digest else { throw StorageFailure.recoveryRequired("destination content changed") }
+					entry.published = checked.stamp
+				} else {
+					guard existing.sameContent(entry.published ?? entry.original) else { throw StorageFailure.recoveryRequired("destination content changed") }
+					entry.published = existing
+				}
 			} else {
 				guard entry.published == nil else { throw StorageFailure.recoveryRequired("published destination is missing") }
 				if entry.copy {
@@ -166,9 +173,14 @@ extension StorageState {
 					try source.rename(entry.claimedSource, to: target, path: entry.destination)
 				}
 				event(.filePublished(entry.index))
-				let checked = try target.checkedDigest(entry.destination, check: check)
-				guard checked.hash == entry.digest else { throw StorageFailure.recoveryRequired("published bytes changed") }
-				entry.published = checked.stamp
+				if entry.verifyDigest {
+					let checked = try target.checkedDigest(entry.destination, check: check)
+					guard checked.hash == entry.digest else { throw StorageFailure.recoveryRequired("published bytes changed") }
+					entry.published = checked.stamp
+				} else {
+					guard let current = try target.inspect(entry.destination), current.sameContent(entry.original) else { throw StorageFailure.recoveryRequired("published bytes changed") }
+					entry.published = current
+				}
 			}
 			journal.entries[index] = entry; try persist(journal); event(.entryDurable(entry.index))
 		}
@@ -259,7 +271,7 @@ extension StorageState {
 		event(.sourceRemoved(entry.index))
 	}
 	private func claimSource(_ entry: StorageJournal.Entry, from source: StorageDirectory, check: () throws -> Void) throws -> FileStamp? {
-		guard let stamp = try source.claimFile(entry.source, as: entry.claimedSource, expected: entry.original, digest: entry.digest, check: check,
+		guard let stamp = try source.claimFile(entry.source, as: entry.claimedSource, expected: entry.original, digest: entry.digest, verifyDigest: entry.verifyDigest, check: check,
 			beforeClaim: { event(.sourceWillBeClaimed(entry.index)) }) else { return nil }
 		event(.sourceClaimed(entry.index))
 		return stamp

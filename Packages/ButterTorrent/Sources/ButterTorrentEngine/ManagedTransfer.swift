@@ -134,6 +134,7 @@ public actor ManagedTransfer {
 			pieces = try Set(files.flatMap { try storage.layout.pieces(touchingFile: $0) }).sorted()
 		} else { pieces = Array(0..<storage.layout.pieceCount) }
 		try await mutate { storage in
+			if try await storage.snapshot().needsRecovery { try await storage.recover(acceptMatchingCopies: false) }
 			let scope = TransferDiskScope(resources: self.resources)
 			for piece in pieces {
 				try Task.checkCancellation(); try await scope.acquire()
@@ -166,11 +167,15 @@ public actor ManagedTransfer {
 			try await storage.flush()
 		}
 	}
-	public func close() async throws {
+	public func close(allowPendingJournal: Bool = false) async throws {
 		_ = await cancelAutomaticRecovery()
 		try await commands.acquire()
 		do {
-			if !closed { try await quiesce(); try await storage.shutdown(); closed = true }
+			if !closed {
+				if allowPendingJournal { try? await quiesce() } else { try await quiesce() }
+				try await storage.shutdown(allowPendingJournal: allowPendingJournal)
+				closed = true
+			}
 			await commands.release()
 		} catch { await commands.release(); throw error }
 	}

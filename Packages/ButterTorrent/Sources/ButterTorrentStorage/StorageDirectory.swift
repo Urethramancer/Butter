@@ -68,6 +68,9 @@ struct FileStamp: Codable, Equatable, Sendable {
 		changedSeconds = Int64(value.st_ctimespec.tv_sec); changedNanos = Int64(value.st_ctimespec.tv_nsec)
 	}
 	func sameFile(_ other: FileStamp) -> Bool { device == other.device && inode == other.inode }
+	func sameContent(_ other: FileStamp) -> Bool {
+		sameFile(other) && size == other.size && modifiedSeconds == other.modifiedSeconds && modifiedNanos == other.modifiedNanos
+	}
 }
 
 // Root descriptors anchor every operation. Each descendant is opened without following links.
@@ -285,24 +288,37 @@ final class StorageDirectory: @unchecked Sendable {
 			guard unlinkat(directory, name, 0) == 0 else { throw diskError("Cannot remove managed file") }; try sync(directory)
 		}
 	}
-	func claimFile(_ path: String, as claimed: String, expected: FileStamp, digest: Data,
+	func claimFile(_ path: String, as claimed: String, expected: FileStamp, digest: Data, verifyDigest: Bool = true,
 		check: () throws -> Void, beforeClaim: () -> Void = {}) throws -> FileStamp? {
 		var claimedNow = false
 		if try inspect(claimed) == nil {
 			guard let current = try inspect(path) else { return nil }
-			guard current == expected, try self.digest(path, check: check) == digest else { throw StorageFailure.recoveryRequired("source changed before claiming; it was retained") }
+			if verifyDigest {
+				guard current == expected, try self.digest(path, check: check) == digest else { throw StorageFailure.recoveryRequired("source changed before claiming; it was retained") }
+			} else {
+				guard current.sameContent(expected) else { throw StorageFailure.recoveryRequired("source changed before claiming; it was retained") }
+			}
 			beforeClaim()
 			try rename(path, to: self, path: claimed)
 			claimedNow = true
 		}
-		let checked = try checkedDigest(claimed, check: check)
-		guard checked.stamp.sameFile(expected), checked.hash == digest else {
+		if verifyDigest {
+			let checked = try checkedDigest(claimed, check: check)
+			guard checked.stamp.sameFile(expected), checked.hash == digest else {
+				guard claimedNow else { throw StorageFailure.recoveryRequired("unrecognised claim retained at \(url.appendingPathComponent(claimed).path)") }
+				do { try rename(claimed, to: self, path: path) }
+				catch { throw StorageFailure.recoveryRequired("replacement retained at \(url.appendingPathComponent(claimed).path)") }
+				throw StorageFailure.recoveryRequired("source changed during claiming; it was retained")
+			}
+			return checked.stamp
+		}
+		guard let current = try inspect(claimed), current.sameContent(expected) else {
 			guard claimedNow else { throw StorageFailure.recoveryRequired("unrecognised claim retained at \(url.appendingPathComponent(claimed).path)") }
 			do { try rename(claimed, to: self, path: path) }
 			catch { throw StorageFailure.recoveryRequired("replacement retained at \(url.appendingPathComponent(claimed).path)") }
 			throw StorageFailure.recoveryRequired("source changed during claiming; it was retained")
 		}
-		return checked.stamp
+		return current
 	}
 	func rename(_ source: String, to target: StorageDirectory, path: String) throws {
 		try parent(source) { from, name in
