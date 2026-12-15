@@ -89,13 +89,30 @@ import ButterTorrentMetadata
 
 actor ScriptedTracker: TrackerAnnouncing {
 	struct Call: Sendable { let url: URL; let request: TrackerRequest }
+	struct Reply: Sendable {
+		var seeds: Int64?
+		var partials: Int64?
+		var peers: Data
+		static let defaultPeer = Reply(seeds: 1, partials: 0, peers: Data([127, 0, 0, 1, 0x1a, 0xe1]))
+		static let empty = Reply(seeds: 0, partials: 0, peers: Data())
+	}
 	var calls: [Call] = []
 	var failures: Set<String> = []
+	var replies: [String: Reply] = [:]
 	func fail(_ hosts: Set<String>) { failures = hosts }
+	func setReply(_ reply: Reply, for host: String) { replies[host] = reply }
 	func announce(to tracker: URL, request: TrackerRequest) async throws -> TrackerResponse {
 		calls.append(Call(url: tracker, request: request))
-		if failures.contains(tracker.host!) { throw HTTPServiceError.status(503) }
-		return try TrackerResponse(bencode(["interval": .integer(60), "min interval": .integer(90), "peers": .bytes(Data()), "tracker id": .bytes(Data("session".utf8))]))
+		let host = tracker.host!
+		if failures.contains(host) { throw HTTPServiceError.status(503) }
+		let reply = replies[host] ?? .defaultPeer
+		var fields: [String: BencodeValue] = [
+			"interval": .integer(60), "min interval": .integer(90),
+			"peers": .bytes(reply.peers), "tracker id": .bytes(Data("session".utf8))
+		]
+		if let seeds = reply.seeds { fields["complete"] = .integer(seeds) }
+		if let partials = reply.partials { fields["incomplete"] = .integer(partials) }
+		return try TrackerResponse(bencode(fields))
 	}
 }
 
@@ -123,7 +140,7 @@ actor ScriptedTracker: TrackerAnnouncing {
 		#expect(await switched.urls == (isPrivate ? [b] : []))
 		await client.fail([]); clock.advance(90)
 		_ = try await session.announceIfDue(TrackerCounters(left: 3))
-		#expect(await client.calls.last?.url == (isPrivate ? b : a))
+		#expect(await client.calls.last?.url == b)
 		await client.fail(["b.invalid"]); clock.advance(90)
 		_ = try await session.announceIfDue(TrackerCounters(left: 3))
 		#expect(await client.calls.last?.url == a)
@@ -197,6 +214,81 @@ actor ScriptedTracker: TrackerAnnouncing {
 		try await http.waitForRequests(2)
 		await http.release(HTTPResponse(status: 200, body: try trackerBody()))
 		#expect(try await retry.value?.interval == 60)
+	}
+	@Test func brokenTrackerIsDemotedAndAutoDisabledAfterRepeatedFailures() async throws {
+		let a = URL(string: "https://a.invalid/announce")!, b = URL(string: "https://b.invalid/announce")!
+		let client = ScriptedTracker(), clock = TestClock()
+		await client.fail(["a.invalid"])
+		let session = try TrackerAnnouncer(tiers: [[a], [b]], request: trackerRequest(), client: client, clock: clock,
+			order: { $0 }, maximumConsecutiveFailures: 3)
+		_ = try await session.start(TrackerCounters(left: 3))
+		#expect(await client.calls.map(\.url) == [a, b])
+		// Healthy b stays primary on subsequent announces without retrying broken a.
+		clock.advance(90)
+		_ = try await session.announceIfDue(TrackerCounters(left: 3))
+		#expect(await client.calls.last?.url == b)
+		// If b also fails temporarily, a is retried until it hits the failure limit and is disabled.
+		await client.fail(["a.invalid", "b.invalid"])
+		clock.advance(90)
+		await #expect(throws: (any Error).self) { _ = try await session.announceIfDue(TrackerCounters(left: 3)) }
+		clock.advance(120)
+		await #expect(throws: (any Error).self) { _ = try await session.announceIfDue(TrackerCounters(left: 3)) }
+		#expect(await session.disabled.contains(a))
+		#expect(await session.messages[a]?.contains("Disabled after 3 consecutive failures") == true)
+		// Even if a recovers later, it stays disabled until restarted or re-appended.
+		await client.fail(["b.invalid"])
+		let callsBefore = await client.calls.count
+		clock.advance(240)
+		await #expect(throws: (any Error).self) { _ = try await session.announceIfDue(TrackerCounters(left: 3)) }
+		let callsAfter = await client.calls.dropFirst(callsBefore).map(\.url)
+		#expect(!callsAfter.contains(a))
+	}
+	@Test func zeroPeerTrackersAreSkippedForTrackersWithPeers() async throws {
+		let empty = URL(string: "https://empty.invalid/announce")!, active = URL(string: "https://active.invalid/announce")!
+		let client = ScriptedTracker(), clock = TestClock()
+		await client.setReply(.empty, for: "empty.invalid")
+		await client.setReply(.init(seeds: 4, partials: 2, peers: Data([127, 0, 0, 1, 0x1a, 0xe1])), for: "active.invalid")
+		let session = try TrackerAnnouncer(tiers: [[empty], [active]], request: trackerRequest(), client: client, clock: clock, order: { $0 })
+		let initial = try await session.start(TrackerCounters(left: 3))
+		#expect(initial.peers.count == 1 && initial.complete == 4)
+		#expect(await client.calls.map(\.url) == [empty, active])
+		// Next announce skips the known zero-peer tracker and goes straight to active.
+		clock.advance(90)
+		let periodic = try await session.announceIfDue(TrackerCounters(left: 3))
+		#expect(periodic?.complete == 4)
+		#expect(await client.calls.last?.url == active)
+		#expect(await client.calls.filter { $0.url == empty }.count == 1)
+	}
+	@Test func trackersArePrioritisedBySeedsThenPartials() async throws {
+		let partialLow = URL(string: "https://low.invalid/announce")!
+		let partialHigh = URL(string: "https://high.invalid/announce")!
+		let seeded = URL(string: "https://seed.invalid/announce")!
+		let client = ScriptedTracker(), clock = TestClock()
+		let onePeer = Data([127, 0, 0, 1, 0x1a, 0xe1])
+		await client.setReply(.init(seeds: 0, partials: 2, peers: onePeer), for: "low.invalid")
+		await client.setReply(.init(seeds: 0, partials: 9, peers: onePeer), for: "high.invalid")
+		await client.setReply(.init(seeds: 6, partials: 1, peers: onePeer), for: "seed.invalid")
+		let session = try TrackerAnnouncer(tiers: [[partialLow], [partialHigh], [seeded]], request: trackerRequest(), client: client, clock: clock, order: { $0 })
+		// First announce hits partialLow (returns partials immediately).
+		_ = try await session.start(TrackerCounters(left: 3))
+		#expect(await client.calls.last?.url == partialLow)
+		// Second announce probes untried partialHigh (0 seeds, 9 partials).
+		clock.advance(90)
+		_ = try await session.announceIfDue(TrackerCounters(left: 3))
+		#expect(await client.calls.last?.url == partialHigh)
+		// Third announce probes untried seeded (6 seeds) -> becomes primary.
+		clock.advance(90)
+		_ = try await session.announceIfDue(TrackerCounters(left: 3))
+		#expect(await client.calls.last?.url == seeded)
+		// Fourth announce stays on seeded (highest seeds).
+		clock.advance(90)
+		_ = try await session.announceIfDue(TrackerCounters(left: 3))
+		#expect(await client.calls.last?.url == seeded)
+		// If seeded fails, partialHigh (9 partials) is chosen ahead of partialLow (2 partials).
+		await client.fail(["seed.invalid"])
+		clock.advance(90)
+		_ = try await session.announceIfDue(TrackerCounters(left: 3))
+		#expect(await client.calls.last?.url == partialHigh)
 	}
 }
 
