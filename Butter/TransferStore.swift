@@ -26,8 +26,12 @@ struct AddRequest: Identifiable {
 	@Published var selection: Set<String> = [] { didSet { selectionRevision &+= 1 } }
 	private var selectionRevision: UInt64 = 0
 	@Published var addRequest: AddRequest?
-	@Published var error: String?
+	@Published private(set) var issues: [StatusIssue] = []
+	@Published var showStatusTray = false
 	@Published var networkError = ""
+	var error: String? { issues.first?.detail }
+	private var operationalIssues: [String: StatusIssue] = [:]
+	private var operationalOrder: [String] = []
 	@Published var portStatus = "Not checked"
 	@Published var boundPort = 0
 	@Published var udpBound = false
@@ -103,9 +107,68 @@ struct AddRequest: Identifiable {
 			ready = true
 			if !shuttingDown { startPolling() }
 			await nextAdd()
-		} catch { report(error) }
+		} catch { report(error, key: "state-load", title: "Saved State", dismissible: false) }
 	}
-	func report(_ error: Error) { self.error = error.localizedDescription; logger.error("Operation failed; an actionable error was presented to the user.") }
+	func report(_ error: Error, key: String = "operation", title: String = "Operation", transferID: String? = nil, dismissible: Bool = true) {
+		reportMessage(error.localizedDescription, key: key, title: title, transferID: transferID, dismissible: dismissible)
+	}
+	func reportMessage(_ message: String, key: String, title: String, transferID: String? = nil, dismissible: Bool = true) {
+		let issue = StatusIssue(id: key, title: title, detail: message, transferID: transferID, dismissible: dismissible)
+		let changed = operationalIssues[key] != issue
+		operationalIssues[key] = issue
+		if !operationalOrder.contains(key) { operationalOrder.append(key) }
+		if changed { logger.error("Operation failed; an actionable issue is visible in the status tray.") }
+		rebuildIssues()
+	}
+	func clearIssue(_ key: String) {
+		guard operationalIssues.removeValue(forKey: key) != nil else { return }
+		operationalOrder.removeAll { $0 == key }
+		rebuildIssues()
+	}
+	func dismissIssue(_ id: String) {
+		guard operationalIssues[id]?.dismissible == true else { return }
+		clearIssue(id)
+	}
+	private func clearIssues(forTransfer id: String) {
+		let keys = operationalOrder.filter { operationalIssues[$0]?.transferID == id }
+		guard !keys.isEmpty else { return }
+		for key in keys { operationalIssues.removeValue(forKey: key) }
+		operationalOrder.removeAll { keys.contains($0) }
+		rebuildIssues()
+	}
+	private func rebuildIssues() {
+		var result: [StatusIssue] = []
+		var seen: Set<String> = []
+		if !networkError.isEmpty {
+			result.append(StatusIssue(id: "network", title: "Network", detail: networkError, transferID: nil, dismissible: false))
+			seen.insert("network")
+		}
+		for torrent in transfers where !torrent.error.isEmpty {
+			let key = "transfer:\(torrent.id)"
+			result.append(StatusIssue(id: key, title: title(torrent), detail: torrent.error, transferID: torrent.id, dismissible: false))
+			seen.insert(key)
+		}
+		for record in records where record.moveFailed {
+			let transferKey = "transfer:\(record.id)"
+			let moveKey = "move:\(record.id)"
+			guard !seen.contains(transferKey), operationalIssues[moveKey] == nil else { continue }
+			let name = record.name ?? (record.source.hasPrefix("magnet:") ? "Transfer" : URL(fileURLWithPath: record.source).lastPathComponent)
+			result.append(StatusIssue(id: moveKey, title: name, detail: "Could not move completed data to destination.", transferID: record.id, dismissible: false))
+			seen.insert(moveKey)
+		}
+		for key in operationalOrder {
+			if let issue = operationalIssues[key], !seen.contains(key) {
+				result.append(issue)
+				seen.insert(key)
+			}
+		}
+		if issues != result { issues = result }
+	}
+	private func transferLabel(_ id: String) -> String {
+		if let torrent = transfers.first(where: { $0.id == id }) { return title(torrent) }
+		if let record = record(id) { return record.name ?? (record.source.hasPrefix("magnet:") ? "Transfer" : URL(fileURLWithPath: record.source).lastPathComponent) }
+		return "Transfer"
+	}
 	private func restore(_ record: TransferRecord) async {
 		do {
 			let result = try JSONSerialization.jsonObject(with: await engine.perform("add", ["id": record.id, "source": record.source, "destination": record.destination, "restore": true])) as? [String: Any]
@@ -113,7 +176,7 @@ struct AddRequest: Identifiable {
 				records.removeAll { $0.id == record.id }; selection = [existing]
 			}
 			restoreFailures[record.id] = nil
-		} catch { restoreFailures[record.id] = error.localizedDescription; report(error) }
+		} catch { restoreFailures[record.id] = error.localizedDescription; logger.error("Transfer restoration failed; details are visible on the transfer."); rebuildIssues() }
 	}
 	private func startPolling() {
 		guard automaticPolling && polling == nil else { return }
@@ -126,7 +189,7 @@ struct AddRequest: Identifiable {
 	}
 	@discardableResult func persist(cleanShutdown: Bool = false) async -> Bool {
 		guard loadedState else {
-			report(NSError(domain: "Butter.Storage", code: 1, userInfo: [NSLocalizedDescriptionKey: "Saved state could not be loaded. Restore or repair state.json before saving changes."]))
+			reportMessage("Saved state could not be loaded. Restore or repair state.json before saving changes.", key: "state-load", title: "Saved State", dismissible: false)
 			return false
 		}
 		if cleanShutdown { cleanMarkerMayBeSet = true }
@@ -134,8 +197,8 @@ struct AddRequest: Identifiable {
 		let previous = saving
 		let task = Task {
 			_ = await previous?.value
-			do { try await storage.save(state); return true }
-			catch { report(error); return false }
+			do { try await storage.save(state); clearIssue("save-state"); return true }
+			catch { report(error, key: "save-state", title: "Saved State", dismissible: false); return false }
 		}
 		saving = task
 		let success = await task.value
@@ -165,20 +228,32 @@ struct AddRequest: Identifiable {
 		guard !refreshing && !shuttingDown else { return }; refreshing = true; defer { refreshing = false }
 		do {
 			let snapshot = try await engine.snapshot()
+			clearIssue("engine-refresh")
 			for transfer in snapshot.transfers where !transfer.error.isEmpty && observedErrors[transfer.id] != transfer.error { logger.error("An engine operation failed; details are visible on the transfer."); observedErrors[transfer.id] = transfer.error }
 			transfers = snapshot.transfers.filter { record($0.id) != nil }; networkError = snapshot.networkError; boundPort = snapshot.port; udpBound = snapshot.udp
 			transfers += records.compactMap { record in restoreFailures[record.id].map { TransferSnapshot.unavailable(record, error: $0) } }
+			// Auto-pause any transfer reporting an active error (such as disk full or I/O failure) so it stops retrying.
+			var autoPaused = false
+			for torrent in transfers where !torrent.error.isEmpty && restoreFailures[torrent.id] == nil {
+				if let index = records.firstIndex(where: { $0.id == torrent.id }), records[index].wanted {
+					records[index].wanted = false; records[index].force = false
+					decisions[torrent.id] = nil
+					autoPaused = true
+					_ = try? await engine.perform("pause", ["id": torrent.id])
+				}
+			}
 			for torrent in transfers where !moving.contains(torrent.id) {
 				if let index = records.firstIndex(where: { $0.id == torrent.id }) { records[index].destination = torrent.path }
 			}
 			for event in snapshot.events {
 				if event.kind == "duplicate", let existing = event.existingID {
-					records.removeAll { $0.id == event.id }; selection = [existing]; decisions[existing] = nil; decisions[event.id] = nil; await persist(); continue
+					records.removeAll { $0.id == event.id }; selection = [existing]; decisions[existing] = nil; decisions[event.id] = nil; clearIssues(forTransfer: event.id); await persist(); continue
 				}
 				guard let index = records.firstIndex(where: { $0.id == event.id }) else { continue }
-				if event.kind == "moved" { records[index].destination = event.path ?? records[index].destination; records[index].moved = true; records[index].moveFailed = false; moving.remove(event.id); await persist() }
+				if event.kind == "moved" { records[index].destination = event.path ?? records[index].destination; records[index].moved = true; records[index].moveFailed = false; moving.remove(event.id); clearIssue("move:\(event.id)"); await persist() }
 				if event.kind == "moveFailed" { records[index].moveFailed = true; moving.remove(event.id); await persist() }
 			}
+			if autoPaused { _ = await persist() }
 			for torrent in transfers { await processCompletion(torrent) }
 			var observations = transfers.filter { restoreFailures[$0.id] == nil }.map { torrent in
 				let r = record(torrent.id)
@@ -190,16 +265,30 @@ struct AddRequest: Identifiable {
 			for id in stopped { if let index = records.firstIndex(where: { $0.id == id }) { records[index].wanted = false; records[index].force = false } }
 			for i in observations.indices where stopped.contains(observations[i].id) { observations[i].wanted = false }
 			let next = scheduler.schedule(observations, downloads: preferences.activeDownloads, seeds: preferences.activeSeeds)
+			var updatedDecisions = next
 			for (id, decision) in next where decisions[id] != decision {
-				_ = try await engine.perform("run", ["id": id, "running": decision.running, "downloadLimit": decision.downloadLimit, "uploadLimit": decision.uploadLimit])
+				do {
+					_ = try await engine.perform("run", ["id": id, "running": decision.running, "downloadLimit": decision.downloadLimit, "uploadLimit": decision.uploadLimit])
+					clearIssue("run:\(id)")
+				} catch {
+					if decision.running, let index = records.firstIndex(where: { $0.id == id }) {
+						records[index].wanted = false; records[index].force = false
+					}
+					updatedDecisions[id] = .init(running: false, downloadLimit: 0, uploadLimit: 0)
+					report(error, key: "run:\(id)", title: transferLabel(id), transferID: id)
+				}
 			}
-			decisions = next
+			decisions = updatedDecisions
 			if Date().timeIntervalSince(lastSave) > 15 {
-				await persist(); lastSave = Date()
-				for torrent in transfers where restoreFailures[torrent.id] == nil { _ = try await engine.perform("save", ["id": torrent.id]) }
+				_ = await persist(); lastSave = Date()
+				for torrent in transfers where restoreFailures[torrent.id] == nil && torrent.error.isEmpty {
+					do { _ = try await engine.perform("save", ["id": torrent.id]); clearIssue("engine-save:\(torrent.id)") }
+					catch { report(error, key: "engine-save:\(torrent.id)", title: title(torrent), transferID: torrent.id, dismissible: false) }
+				}
 			}
 			await scanWatchFolder()
-		} catch { report(error) }
+			rebuildIssues()
+		} catch { report(error, key: "engine-refresh", title: "Engine", dismissible: false) }
 	}
 	private func processCompletion(_ torrent: TransferSnapshot) async {
 		guard let record = record(torrent.id), !renaming.contains(torrent.id), torrent.complete && torrent.metadata && torrent.error.isEmpty else { return }
@@ -207,8 +296,8 @@ struct AddRequest: Identifiable {
 		let requiresMove = !record.creation && !preferences.finalFolder.isEmpty && URL(fileURLWithPath: torrent.path).standardizedFileURL.path != URL(fileURLWithPath: preferences.finalFolder).standardizedFileURL.path
 		if requiresMove && !record.moved && !record.moveFailed && !moving.contains(torrent.id) {
 			moving.insert(torrent.id)
-			do { _ = try await engine.perform("move", ["id": torrent.id, "destination": preferences.finalFolder]) }
-			catch { moving.remove(torrent.id); if let i = records.firstIndex(where: { $0.id == torrent.id }) { records[i].moveFailed = true }; report(error) }
+			do { _ = try await engine.perform("move", ["id": torrent.id, "destination": preferences.finalFolder]); clearIssue("move:\(torrent.id)") }
+			catch { moving.remove(torrent.id); if let i = records.firstIndex(where: { $0.id == torrent.id }) { records[i].moveFailed = true }; report(error, key: "move:\(torrent.id)", title: title(torrent), transferID: torrent.id) }
 		}
 		guard let index = records.firstIndex(where: { $0.id == torrent.id }) else { return }
 		if !requiresMove || records[index].moved {
@@ -225,7 +314,8 @@ struct AddRequest: Identifiable {
 				Blocklist.merge(allRanges).map { ["first": $0.first, "last": $0.last] }
 			}.value
 			_ = try await engine.perform("blocklist", ["ranges": payload])
-		} catch { report(error) }
+			clearIssue("network-apply")
+		} catch { report(error, key: "network-apply", title: "Network", dismissible: false) }
 	}
 	func networkSettings(port: Int? = nil) -> [String: Any] {
 		["utp": preferences.utp, "port": port ?? preferences.port, "peers": max(1, preferences.peers), "torrentPeers": max(1, preferences.torrentPeers), "mapping": allowsSystemIntegration, "dht": allowsSystemIntegration && preferences.dht, "pex": allowsSystemIntegration && preferences.pex, "lsd": allowsSystemIntegration && preferences.lsd]
@@ -235,7 +325,7 @@ struct AddRequest: Identifiable {
 	}
 	func settingsChanged(from old: Preferences) async {
 		if old.downloadLimit != preferences.downloadLimit || old.uploadLimit != preferences.uploadLimit {
-			do { try await applyBandwidthLimits() } catch { report(error) }
+			do { try await applyBandwidthLimits(); clearIssue("bandwidth") } catch { report(error, key: "bandwidth", title: "Bandwidth", dismissible: false) }
 		}
 		await persist()
 		if old.utp != preferences.utp || old.port != preferences.port || old.peers != preferences.peers || old.torrentPeers != preferences.torrentPeers || old.dht != preferences.dht || old.pex != preferences.pex || old.lsd != preferences.lsd || old.blocklists != preferences.blocklists { await applyNetwork() }
@@ -309,7 +399,7 @@ struct AddRequest: Identifiable {
 		guard !shuttingDown else { return }
 		activeOperations += 1; defer { activeOperations -= 1 }
 		if command == "retry", restoreFailures[id] != nil, let record = record(id) { await restore(record); return }
-		do { var p = extra; p["id"] = id; _ = try await engine.perform(command, p); decisions[id] = nil } catch { report(error) }
+		do { var p = extra; p["id"] = id; _ = try await engine.perform(command, p); decisions[id] = nil; clearIssue("run:\(id)"); clearIssue("cmd:\(id)") } catch { report(error, key: "cmd:\(id)", title: transferLabel(id), transferID: id) }
 	}
 	func remove(_ ids: Set<String>, trash: Bool) async {
 		guard !shuttingDown else { return }
@@ -321,7 +411,7 @@ struct AddRequest: Identifiable {
 			do {
 				if restoreFailures[id] == nil || trash { _ = try await engine.perform("remove", ["id": id, "trash": trash, "retainState": true]) }
 				let index = records.firstIndex { $0.id == id } ?? records.count
-				restoreFailures[id] = nil; records.removeAll { $0.id == id }; transfers.removeAll { $0.id == id }; selection.remove(id); decisions[id] = nil
+				restoreFailures[id] = nil; records.removeAll { $0.id == id }; transfers.removeAll { $0.id == id }; selection.remove(id); decisions[id] = nil; clearIssues(forTransfer: id)
 				if await persist() {
 					_ = try await engine.perform("forget", ["id": id])
 				} else {
@@ -490,9 +580,9 @@ struct AddRequest: Identifiable {
 	}
 	private struct RepairSummary: Decodable { let repairedFiles: Int; let verifiedPieces: Int; let pendingPieces: Int }
 	func retryMove(_ torrent: TransferSnapshot) async {
-		guard !preferences.finalFolder.isEmpty else { error = "Choose a completed-download destination in Transfers settings."; return }
+		guard !preferences.finalFolder.isEmpty else { reportMessage("Choose a completed-download destination in Transfers settings.", key: "move:\(torrent.id)", title: title(torrent), transferID: torrent.id); return }
 		moving.insert(torrent.id)
-		do { _ = try await engine.perform("move", ["id": torrent.id, "destination": preferences.finalFolder]) } catch { moving.remove(torrent.id); report(error) }
+		do { _ = try await engine.perform("move", ["id": torrent.id, "destination": preferences.finalFolder]); clearIssue("move:\(torrent.id)") } catch { moving.remove(torrent.id); report(error, key: "move:\(torrent.id)", title: title(torrent), transferID: torrent.id) }
 	}
 	func chooseMoveDestination(_ ids: Set<String>) {
 		guard !shuttingDown else { return }
@@ -532,8 +622,9 @@ struct AddRequest: Identifiable {
 				if let index = transfers.firstIndex(where: { $0.id == id }) {
 					transfers[index].path = target
 				}
+				clearIssue("move:\(id)")
 				await persist()
-			} catch { report(error) }
+			} catch { report(error, key: "move:\(id)", title: transferLabel(id), transferID: id) }
 		}
 	}
 	func create(source: String, trackers: [String], isPrivate: Bool, start: Bool) async -> Bool {
@@ -591,7 +682,7 @@ struct AddRequest: Identifiable {
 		while shutdownResult == nil {
 			if Task.isCancelled || ProcessInfo.processInfo.systemUptime >= deadline {
 				shutdownExpired = true
-				report(NSError(domain: "Butter.Lifecycle", code: 1, userInfo: [NSLocalizedDescriptionKey: "An operation is still finishing. Butter will remain open. Wait for it to complete before quitting."]))
+				reportMessage("An operation is still finishing. Butter will remain open. Wait for it to complete before quitting.", key: "shutdown", title: "Quit")
 				return false
 			}
 			try? await Task.sleep(for: .milliseconds(20))

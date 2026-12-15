@@ -4,6 +4,7 @@ import Foundation
 	var commands: [String] = []
 	var bandwidth: [String: Int] = [:]
 	var moves: [(id: String, destination: String)] = []
+	var snapshotTransfers: [TransferSnapshot] = []
 	var addFailure = false
 	var holdSnapshot = false
 	var holdShutdown = false
@@ -27,7 +28,7 @@ import Foundation
 	}
 	func snapshot() async throws -> EngineSnapshot {
 		if holdSnapshot { await wait() }
-		return EngineSnapshot(transfers: [], events: [], port: 0, udp: false, networkError: "", creationProgress: 0)
+		return EngineSnapshot(transfers: snapshotTransfers, events: [], port: 0, udp: false, networkError: "", creationProgress: 0)
 	}
 }
 
@@ -67,11 +68,26 @@ enum StoreRegressionTests {
 		let persistedMoved = try await StateStorage(root: root).load().transfers.first { $0.id == "restored" }
 		try check(engine.moves.count == 1 && engine.moves[0].id == "restored" && engine.moves[0].destination == movedFolder.standardizedFileURL.path, "Manual move sends move command with standardised destination")
 		try check(store.record("restored")?.destination == movedFolder.standardizedFileURL.path && store.record("restored")?.moved == true && persistedMoved?.destination == movedFolder.standardizedFileURL.path && persistedMoved?.moved == true, "Manual move updates and persists transfer destination")
-		let multiFile = TransferSnapshot(id: "m", name: "Album", state: "Seeding", error: "", path: "/tmp/downloads", down: 0, up: 0, total: 2, wanted: 2, done: 2, verified: 2, uploaded: 0, eta: "", complete: true, metadata: true, private: false, demand: false, hashes: [], pieces: [], files: [TransferFile(index: 0, path: "Album/01.flac", original: "Album/01.flac", size: 1, done: 1, selected: true, pad: false), TransferFile(index: 1, path: "Album/Sub/02.flac", original: "Album/Sub/02.flac", size: 1, done: 1, selected: true, pad: false)], trackers: [], peers: [])
+		let multiFile = TransferSnapshot(id: "m", name: "Album", path: "/tmp/downloads", state: "Seeding", error: "", metadata: true, private: false, complete: true, progress: 1, wanted: 2, done: 2, total: 2, down: 0, up: 0, downloaded: 2, uploaded: 0, demand: false, hashes: [], pieces: [], files: [TransferFile(index: 0, path: "Album/01.flac", original: "Album/01.flac", size: 1, done: 1, selected: true, pad: false), TransferFile(index: 1, path: "Album/Sub/02.flac", original: "Album/Sub/02.flac", size: 1, done: 1, selected: true, pad: false)], trackers: [], peers: [])
 		try check(TransferStore.revealTarget(for: multiFile, exists: { $0 == "/tmp/downloads/Album" }).path == "/tmp/downloads/Album", "Multi-file reveal selects top-level torrent folder")
 		try check(TransferStore.revealTarget(for: multiFile, exists: { _ in false }).path == "/tmp/downloads", "Missing payload falls back to destination folder")
-		let singleFile = TransferSnapshot(id: "s", name: "movie.mkv", state: "Seeding", error: "", path: "/tmp/downloads", down: 0, up: 0, total: 1, wanted: 1, done: 1, verified: 1, uploaded: 0, eta: "", complete: true, metadata: true, private: false, demand: false, hashes: [], pieces: [], files: [TransferFile(index: 0, path: "movie.mkv", original: "movie.mkv", size: 1, done: 1, selected: true, pad: false)], trackers: [], peers: [])
+		let singleFile = TransferSnapshot(id: "s", name: "movie.mkv", path: "/tmp/downloads", state: "Seeding", error: "", metadata: true, private: false, complete: true, progress: 1, wanted: 1, done: 1, total: 1, down: 0, up: 0, downloaded: 1, uploaded: 0, demand: false, hashes: [], pieces: [], files: [TransferFile(index: 0, path: "movie.mkv", original: "movie.mkv", size: 1, done: 1, selected: true, pad: false)], trackers: [], peers: [])
 		try check(TransferStore.revealTarget(for: singleFile, exists: { $0 == "/tmp/downloads/movie.mkv" }).path == "/tmp/downloads/movie.mkv", "Single-file reveal selects the file in its destination folder")
+		// Disk-full / write error auto-pauses the transfer, deduplicates persistent issues, and clears on recovery.
+		engine.commands.removeAll()
+		var errored = TransferSnapshot(id: "restored", name: "BigFile", path: movedFolder.standardizedFileURL.path, state: "Downloading", error: "No space left on device", metadata: true, private: false, complete: false, progress: 0.1, wanted: 100, done: 10, total: 100, down: 0, up: 0, downloaded: 10, uploaded: 0, demand: false, hashes: [], pieces: [], files: [], trackers: [], peers: [])
+		if let idx = store.records.firstIndex(where: { $0.id == "restored" }) { store.records[idx].wanted = true }
+		engine.snapshotTransfers = [errored]
+		await store.refresh()
+		await store.refresh()
+		try check(store.record("restored")?.wanted == false, "Disk error auto-pauses the failing transfer")
+		try check(engine.commands.filter { $0 == "pause" }.count == 1, "Auto-pause sends pause once without looping")
+		try check(store.issues.count == 1 && store.issues[0].id == "transfer:restored" && store.issues[0].detail == "No space left on device", "Persistent transfer issue is deduplicated across refreshes")
+		errored.error = ""; errored.state = "Paused"
+		engine.snapshotTransfers = [errored]
+		await store.refresh()
+		try check(store.issues.isEmpty, "Clearing the underlying transfer error automatically clears the status tray issue")
+		engine.snapshotTransfers = []
 		let failedEngine = FakeEngine(); failedEngine.addFailure = true
 		let failedRestore = TransferStore(root: root, engine: failedEngine, automaticPolling: false, allowsSystemIntegration: false)
 		await failedRestore.start(); await failedRestore.refresh()

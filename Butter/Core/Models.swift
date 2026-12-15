@@ -141,6 +141,13 @@ struct TransferSnapshot: Codable, Identifiable {
 		Self(id: record.id, name: record.name ?? (record.source.hasPrefix("magnet:") ? "Unavailable transfer" : URL(fileURLWithPath: record.source).lastPathComponent), path: record.destination, state: "Unavailable", error: error, metadata: false, private: false, complete: false, progress: 0, wanted: 0, done: 0, total: 0, down: 0, up: 0, downloaded: 0, uploaded: 0, demand: false, hashes: [], pieces: [], files: [], trackers: [], peers: [])
 	}
 }
+struct StatusIssue: Identifiable, Equatable, Sendable {
+	var id: String
+	var title: String
+	var detail: String
+	var transferID: String?
+	var dismissible: Bool
+}
 struct EngineEvent: Codable { var kind: String; var id: String; var path: String?; var existingID: String? }
 struct EngineSnapshot: Codable {
 	var transfers: [TransferSnapshot]

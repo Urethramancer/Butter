@@ -51,6 +51,10 @@ struct ContentView: View {
 						groupSection("ungrouped", title: "Ungrouped", colour: "grey", members: visible.filter { store.group(for: $0) == nil })
 					}.listStyle(.inset)
 				}
+				if store.showStatusTray {
+					Divider()
+					StatusTray()
+				}
 				Divider(); StatusBar().padding(.horizontal, 12).padding(.vertical, 7)
 			}
 			.navigationTitle(filter.rawValue)
@@ -75,7 +79,6 @@ struct ContentView: View {
 		.sheet(item: $store.addRequest, onDismiss: { store.dismissAdd() }) { AddTorrentSheet(request: $0) }
 		.sheet(isPresented: $store.showCreator, onDismiss: { Task { await store.presentPendingAdd() } }) { CreateTorrentSheet() }
 		.sheet(isPresented: $store.showMagnet, onDismiss: { Task { await store.presentPendingAdd() } }) { MagnetSheet() }
-		.alert("Butter couldn’t complete the operation", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) { Button("OK") { store.error = nil } } message: { Text(store.error ?? "") }
 	}
 	@ViewBuilder private func groupSection(_ key: String, title: String, colour: String, members: [TransferSnapshot]) -> some View {
 		if !members.isEmpty {
@@ -131,6 +134,12 @@ struct TorrentRow: View {
 			Menu { PriorityMenu(ids: store.selection.contains(torrent.id) ? store.selection : [torrent.id]) } label: { Image(systemName: "line.3.horizontal.decrease.circle").symbolRenderingMode(.palette).font(.title3).foregroundStyle(prominence == .increased ? Color.white : Color.primary) }.menuStyle(.borderlessButton).frame(width: 23).controlHelp("Change priority for \(store.title(torrent))").accessibilityValue(store.priority(for: torrent).label)
 			VStack(alignment: .leading, spacing: 5) {
 				HStack {
+					if !torrent.error.isEmpty || store.record(torrent.id)?.moveFailed == true {
+						Image(systemName: "exclamationmark.circle.fill")
+							.foregroundStyle(selected && prominence == .increased ? Color.white : Color.red)
+							.help(torrent.error.isEmpty ? "Move failed." : torrent.error)
+							.accessibilityLabel("Transfer error")
+					}
 					if store.renamingTransferID == torrent.id {
 						InlineRenameField(
 							initialText: store.title(torrent),
@@ -219,8 +228,83 @@ struct StatusBar: View {
 			Spacer(minLength: 0)
 			if store.preferences.statusItems.contains("Download speed") { Text("↓ \(speed(store.transfers.reduce(0) { $0 + $1.down }))") }
 			if store.preferences.statusItems.contains("Upload speed") { Text("↑ \(speed(store.transfers.reduce(0) { $0 + $1.up }))") }
-			if !store.networkError.isEmpty { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help(store.networkError).accessibilityLabel("Network warning").accessibilityValue(store.networkError) }
+			Button {
+				store.showStatusTray.toggle()
+			} label: {
+				HStack(spacing: 5) {
+					if !store.issues.isEmpty {
+						Image(systemName: "exclamationmark.circle.fill")
+							.foregroundStyle(.red)
+						Text(store.issues.count == 1 ? "1 issue" : "\(store.issues.count) issues")
+							.foregroundStyle(.red)
+					} else {
+						Text("Status")
+					}
+					Image(systemName: store.showStatusTray ? "chevron.down" : "chevron.up")
+						.imageScale(.small)
+				}
+			}
+			.buttonStyle(.plain)
+			.accessibilityIdentifier("status-tray-toggle")
+			.accessibilityLabel(store.issues.isEmpty ? "Status tray, no issues" : "Status tray, \(store.issues.count) active issues")
+			.help(store.issues.isEmpty ? "Show status tray." : "Show \(store.issues.count) active \(store.issues.count == 1 ? "issue" : "issues").")
 		}.font(.caption).foregroundStyle(.secondary).monospacedDigit()
+	}
+}
+struct StatusTray: View {
+	@EnvironmentObject private var store: TransferStore
+	var body: some View {
+		VStack(alignment: .leading, spacing: 0) {
+			if store.issues.isEmpty {
+				HStack(spacing: 8) {
+					Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+					Text("All clear — no active issues.").font(.caption).foregroundStyle(.secondary)
+					Spacer(minLength: 0)
+				}
+				.padding(.horizontal, 12)
+				.padding(.vertical, 8)
+			} else {
+				ScrollView {
+					VStack(alignment: .leading, spacing: 6) {
+						ForEach(store.issues) { issue in
+							HStack(alignment: .center, spacing: 8) {
+								Image(systemName: "exclamationmark.circle.fill")
+									.foregroundStyle(.red)
+								VStack(alignment: .leading, spacing: 1) {
+									Text(issue.title).font(.caption.weight(.semibold))
+									Text(issue.detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+								}
+								Spacer(minLength: 8)
+								if let transferID = issue.transferID {
+									Button("Select") { store.selection = [transferID] }
+										.controlSize(.mini)
+									Button("Move Data…") { store.chooseMoveDestination([transferID]) }
+										.controlSize(.mini)
+									Button("Retry") { Task { await store.setRunning([transferID], running: true) } }
+										.controlSize(.mini)
+								}
+								if issue.dismissible {
+									Button { store.dismissIssue(issue.id) } label: {
+										Image(systemName: "xmark")
+									}
+									.buttonStyle(.plain)
+									.foregroundStyle(.secondary)
+									.controlHelp("Dismiss issue")
+								}
+							}
+							.padding(.horizontal, 10)
+							.padding(.vertical, 6)
+							.background(Color.red.opacity(0.08), in: .rect(cornerRadius: 6))
+						}
+					}
+					.padding(.horizontal, 12)
+					.padding(.vertical, 8)
+				}
+				.frame(maxHeight: 160)
+			}
+		}
+		.background(.bar)
+		.accessibilityIdentifier("status-tray")
 	}
 }
 struct RemovalConfirmationBanner: View {

@@ -4,16 +4,34 @@ import UniformTypeIdentifiers
 
 struct PreferencesView: View {
 	@EnvironmentObject private var store: TransferStore
+	private var settingsIssue: StatusIssue? {
+		store.issues.first { ["settings", "network-apply", "bandwidth", "save-state"].contains($0.id) }
+	}
 	var body: some View {
-		TabView {
-			GeneralPreferences().tabItem { Label("General", systemImage: "gearshape") }
-			TransferPreferences().tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down") }
-			NetworkPreferences().tabItem { Label("Network", systemImage: "network") }
-			GroupPreferences().tabItem { Label("Groups", systemImage: "folder.badge.gearshape") }
-			TrackerPreferences().tabItem { Label("Favourite Trackers", systemImage: "star") }
+		VStack(spacing: 0) {
+			TabView {
+				GeneralPreferences().tabItem { Label("General", systemImage: "gearshape") }
+				TransferPreferences().tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down") }
+				NetworkPreferences().tabItem { Label("Network", systemImage: "network") }
+				GroupPreferences().tabItem { Label("Groups", systemImage: "folder.badge.gearshape") }
+				TrackerPreferences().tabItem { Label("Favourite Trackers", systemImage: "star") }
+			}
+			if let issue = settingsIssue {
+				Divider()
+				HStack(spacing: 8) {
+					Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+					Text(issue.detail).font(.caption).textSelection(.enabled)
+					Spacer(minLength: 8)
+					if issue.dismissible {
+						Button { store.dismissIssue(issue.id) } label: { Image(systemName: "xmark") }.buttonStyle(.plain).foregroundStyle(.secondary)
+					}
+				}
+				.padding(.horizontal, 12)
+				.padding(.vertical, 8)
+				.background(Color.red.opacity(0.08))
+			}
 		}.frame(width: 730, height: 610)
 		.onChange(of: store.preferences) { old, _ in Task { await store.settingsChanged(from: old) } }
-		.alert("Settings error", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) { Button("OK") { store.error = nil } } message: { Text(store.error ?? "") }
 	}
 }
 struct GeneralPreferences: View {
@@ -92,9 +110,10 @@ private struct BandwidthField: View {
 		guard let mb = Double(number), mb >= 0, mb <= Double(Int32.max) / 1_000_000,
 			mb == 0 || mb >= 0.000001 else {
 			draft = formatted
-			store.error = "Enter 0 for unlimited or a rate between 0.000001 and 2147.483647 MB/s."
+			store.reportMessage("Enter 0 for unlimited or a rate between 0.000001 and 2147.483647 MB/s.", key: "settings", title: "Settings")
 			return
 		}
+		store.clearIssue("settings")
 		bytesPerSecond = mb == 0 ? nil : Int((mb * 1_000_000).rounded())
 		draft = formatted
 	}
@@ -132,11 +151,11 @@ struct NetworkPreferences: View {
 				guard let port = result?["port"] else { continue }
 				try await Task.sleep(for: .milliseconds(600))
 				let snapshot = try await store.engine.snapshot()
-				if snapshot.port == port && snapshot.udp && snapshot.networkError.isEmpty { store.preferences.port = port; store.boundPort = port; store.udpBound = true; store.portStatus = "Not checked"; return }
+				if snapshot.port == port && snapshot.udp && snapshot.networkError.isEmpty { store.preferences.port = port; store.boundPort = port; store.udpBound = true; store.portStatus = "Not checked"; store.clearIssue("settings"); return }
 			}
-			store.error = "Could not bind a free listening port. Check firewall and interface settings, then retry."
+			store.reportMessage("Could not bind a free listening port. Check firewall and interface settings, then retry.", key: "settings", title: "Settings")
 			await store.applyNetwork()
-		} catch { store.report(error); await store.applyNetwork() }
+		} catch { store.report(error, key: "settings", title: "Settings"); await store.applyNetwork() }
 	}
 	private func importBlocklists() {
 		let panel = NSOpenPanel(); panel.allowsMultipleSelection = true
@@ -145,12 +164,13 @@ struct NetworkPreferences: View {
 				let urls = panel.urls
 				let sources = try await Task.detached { try urls.map { url in BlocklistSource(name: url.lastPathComponent, ranges: try Blocklist.load(from: url)) } }.value
 				store.preferences.blocklists.append(contentsOf: sources)
-			} catch { store.report(error) }
+				store.clearIssue("settings")
+			} catch { store.report(error, key: "settings", title: "Settings") }
 		} }
 	}
 	private func exportBlocklist() {
 		let panel = NSSavePanel(); panel.nameFieldStringValue = "Butter-blocklist.txt"
-		panel.begin { response in guard response == .OK, let url = panel.url else { return }; let ranges = store.preferences.blocklists.flatMap(\.ranges); Task { @MainActor in do { try await Task.detached { try Blocklist.export(ranges).write(to: url, atomically: true, encoding: .utf8) }.value } catch { store.report(error) } } }
+		panel.begin { response in guard response == .OK, let url = panel.url else { return }; let ranges = store.preferences.blocklists.flatMap(\.ranges); Task { @MainActor in do { try await Task.detached { try Blocklist.export(ranges).write(to: url, atomically: true, encoding: .utf8) }.value; store.clearIssue("settings") } catch { store.report(error, key: "settings", title: "Settings") } } }
 	}
 }
 struct GroupPreferences: View {
