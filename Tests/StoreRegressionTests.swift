@@ -109,6 +109,13 @@ enum StoreRegressionTests {
 		try check(store.portStatus.contains("isolated"), "Test configuration stubs external port checks")
 		let settings = store.networkSettings()
 		try check(settings["mapping"] as? Bool == false && settings["dht"] as? Bool == false, "Test configuration disables router mapping and discovery")
+		let liveEngine = FakeEngine()
+		let liveStore = TransferStore(root: root, engine: liveEngine, automaticPolling: false, allowsSystemIntegration: true)
+		try check(liveStore.preferences.upnpEnabled == true && liveStore.networkSettings()["mapping"] as? Bool == true, "UPnP mapping defaults to enabled")
+		let beforeToggle = liveStore.preferences
+		liveStore.preferences.upnpEnabled = false
+		await liveStore.settingsChanged(from: beforeToggle)
+		try check(liveStore.networkSettings()["mapping"] as? Bool == false && liveEngine.commands.contains("settings"), "Disabling UPnP updates router mapping setting")
 		let selection = TransferStore(root: root, engine: FakeEngine(), automaticPolling: false, allowsSystemIntegration: false)
 		selection.records = [TransferRecord(id: "a", source: "x", destination: root.path), TransferRecord(id: "b", source: "y", destination: root.path)]
 		selection.selectFromList(["a"]); selection.selectFromList(["a", "b"])

@@ -337,7 +337,7 @@ struct AddRequest: Identifiable {
 		} catch { report(error, key: "network-apply", title: "Network", dismissible: false) }
 	}
 	func networkSettings(port: Int? = nil) -> [String: Any] {
-		["utp": preferences.utp, "port": port ?? preferences.port, "peers": max(1, preferences.peers), "torrentPeers": max(1, preferences.torrentPeers), "mapping": allowsSystemIntegration, "dht": allowsSystemIntegration && preferences.dht, "pex": allowsSystemIntegration && preferences.pex, "lsd": allowsSystemIntegration && preferences.lsd]
+		["utp": preferences.utp, "port": port ?? preferences.port, "peers": max(1, preferences.peers), "torrentPeers": max(1, preferences.torrentPeers), "mapping": allowsSystemIntegration && preferences.upnpEnabled, "dht": allowsSystemIntegration && preferences.dht, "pex": allowsSystemIntegration && preferences.pex, "lsd": allowsSystemIntegration && preferences.lsd]
 	}
 	func checkPort() async {
 		portStatus = allowsSystemIntegration ? await PortChecker().check(boundPort) : "Unknown — isolated test configuration"
@@ -347,7 +347,7 @@ struct AddRequest: Identifiable {
 			do { try await applyBandwidthLimits(); clearIssue("bandwidth") } catch { report(error, key: "bandwidth", title: "Bandwidth", dismissible: false) }
 		}
 		await persist()
-		if old.utp != preferences.utp || old.port != preferences.port || old.peers != preferences.peers || old.torrentPeers != preferences.torrentPeers || old.dht != preferences.dht || old.pex != preferences.pex || old.lsd != preferences.lsd || old.blocklists != preferences.blocklists { await applyNetwork() }
+		if old.utp != preferences.utp || old.upnpEnabled != preferences.upnpEnabled || old.port != preferences.port || old.peers != preferences.peers || old.torrentPeers != preferences.torrentPeers || old.dht != preferences.dht || old.pex != preferences.pex || old.lsd != preferences.lsd || old.blocklists != preferences.blocklists { await applyNetwork() }
 		if allowsSystemIntegration && preferences.notifications && !old.notifications {
 			do { _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) } catch { report(error) }
 		}

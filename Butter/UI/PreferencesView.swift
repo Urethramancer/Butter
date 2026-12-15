@@ -126,13 +126,14 @@ struct NetworkPreferences: View {
 		Form {
 			Section("Connections") {
 				Toggle("Enable incoming and outgoing µTP", isOn: $store.preferences.utp)
+				Toggle("Automatic port mapping (UPnP / NAT-PMP)", isOn: $store.preferences.upnpEnabled)
 				HStack { TextField("Listening port", value: $store.preferences.port, format: .number.grouping(.never)).frame(maxWidth: 230); Button("Randomise") { Task { await randomise() } }.disabled(randomising).help("Bind a free listening port before saving it."); Button("Check Port") { checking = true; Task { await store.checkPort(); checking = false } }.disabled(checking || store.boundPort == 0).help("Ask Transmission’s HTTPS service to check external TCP reachability.") }
 				Text("TCP: \(store.portStatus)").font(.caption)
 				Text("Local UDP/µTP: \(store.udpBound ? "bound on port \(store.boundPort)" : "not confirmed")").font(.caption).foregroundStyle(.secondary)
 				if !store.networkError.isEmpty { Text(store.networkError).font(.caption).foregroundStyle(.orange) }
 				PeerLimitField(title: "Global peer limit", value: $store.preferences.peers, range: 1...5000)
 				PeerLimitField(title: "Per-torrent peer limit", value: $store.preferences.torrentPeers, range: 1...1000)
-				Text("The global peer limit remains authoritative. Router mapping is automatic.").font(.caption).foregroundStyle(.secondary)
+				Text("The global peer limit remains authoritative.").font(.caption).foregroundStyle(.secondary)
 			}
 			Section("Discovery") { Toggle("Peer exchange (PEX)", isOn: $store.preferences.pex); Toggle("Distributed hash table (DHT)", isOn: $store.preferences.dht); Toggle("Local peer discovery", isOn: $store.preferences.lsd); Text("Private torrents always disable these discovery mechanisms.").font(.caption).foregroundStyle(.secondary) }
 			Section("Blocklists") {

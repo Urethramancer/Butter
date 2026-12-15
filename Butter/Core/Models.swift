@@ -58,6 +58,8 @@ struct Preferences: Codable, Equatable {
 	var uploadLimit: Int?
 	var idleMinutes = 0
 	var utp = true
+	// Missing in older saved state. Nil means automatic UPnP/NAT-PMP port mapping is enabled.
+	var upnp: Bool?
 	var port = 6881
 	var peers = 200
 	var torrentPeers = 80
@@ -67,6 +69,10 @@ struct Preferences: Codable, Equatable {
 	var groups: [TorrentGroup] = []
 	var trackers: [FavouriteTracker] = []
 	var blocklists: [BlocklistSource] = []
+	var upnpEnabled: Bool {
+		get { upnp ?? true }
+		set { upnp = newValue }
+	}
 }
 struct TransferRecord: Codable, Identifiable {
 	var id: String = UUID().uuidString
