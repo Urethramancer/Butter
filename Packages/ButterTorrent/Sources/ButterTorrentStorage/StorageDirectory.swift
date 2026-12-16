@@ -71,6 +71,19 @@ struct FileStamp: Codable, Equatable, Sendable {
 	func sameContent(_ other: FileStamp) -> Bool {
 		sameFile(other) && size == other.size && modifiedSeconds == other.modifiedSeconds && modifiedNanos == other.modifiedNanos
 	}
+	func sameContent(_ other: FileStamp?) -> Bool {
+		other.map(sameContent) ?? false
+	}
+}
+
+extension Optional where Wrapped == FileStamp {
+	func sameContent(_ other: FileStamp?) -> Bool {
+		switch (self, other) {
+		case (nil, nil): return true
+		case (let lhs?, let rhs?): return lhs.sameContent(rhs)
+		default: return false
+		}
+	}
 }
 
 // Root descriptors anchor every operation. Each descendant is opened without following links.
@@ -124,7 +137,30 @@ final class StorageDirectory: @unchecked Sendable {
 	func pruneEmptyDirectory(_ path: String) {
 		// A non-recursive removal preserves unrelated contents and refuses symlinks.
 		try? parent(path) { directory, name in
-			if unlinkat(directory, name, AT_REMOVEDIR) == 0 { try sync(directory) }
+			if unlinkat(directory, name, AT_REMOVEDIR) == 0 { try sync(directory); return }
+			guard errno == ENOTEMPTY || errno == EEXIST else { return }
+			let child = openat(directory, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+			guard child >= 0 else { return }
+			guard let stream = fdopendir(child) else { close(child); return }
+			var hasDSStore = false
+			var hasOther = false
+			while let entry = readdir(stream) {
+				let entryName = withUnsafePointer(to: entry.pointee.d_name) { pointer in
+					pointer.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+				}
+				if entryName == "." || entryName == ".." { continue }
+				if entryName == ".DS_Store" { hasDSStore = true }
+				else { hasOther = true; break }
+			}
+			if hasDSStore && !hasOther {
+				var value = stat()
+				if fstatat(dirfd(stream), ".DS_Store", &value, AT_SYMLINK_NOFOLLOW) == 0,
+					value.st_mode & S_IFMT == S_IFREG {
+					_ = unlinkat(dirfd(stream), ".DS_Store", 0)
+				}
+			}
+			closedir(stream)
+			if !hasOther, unlinkat(directory, name, AT_REMOVEDIR) == 0 { try sync(directory) }
 		}
 	}
 	func identity() throws -> FileStamp {

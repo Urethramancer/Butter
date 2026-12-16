@@ -44,6 +44,14 @@ extension StorageState {
 	}
 	func reconcileFile(_ index: Int, stamp: FileStamp?, external: Bool = true) throws {
 		guard stamp != record.stamps[index] else { return }
+		if stamp.sameContent(record.stamps[index]) {
+			// Metadata-only changes (e.g. st_ctime from Spotlight, Finder xattrs, or chmod)
+			// leave payload bytes intact. Drop any cached write descriptor so permissions are
+			// rechecked on the next write, but preserve verified pieces and integrity generation.
+			if openWriteFiles[index] != nil { closeOpenWriteFile(index) }
+			record.stamps[index] = stamp
+			return
+		}
 		if let cached = openWriteFiles[index], stamp.map({ !$0.sameFile(cached.stamp) }) ?? true {
 			closeOpenWriteFile(index)
 		}

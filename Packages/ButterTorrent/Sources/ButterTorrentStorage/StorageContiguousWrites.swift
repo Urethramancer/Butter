@@ -72,6 +72,7 @@ extension StorageState {
 				}
 				var freshStamp: FileStamp? = openedStamp
 				var initialVerified: FileStamp? = verifiedStamp
+				var firstWriteChunk = true
 				pendingFlush.insert(range.file)
 				let slice = UnsafeRawBufferPointer(start: target.baseAddress?.advanced(by: range.bytes.lowerBound), count: range.bytes.count)
 				try StorageDirectory.write(slice, to: file, offset: range.offset, maximumChunk: 1_048_576, profile: profile) {
@@ -88,9 +89,12 @@ extension StorageState {
 						guard let inspected = try directory.inspect(path), inspected.sameFile(opened) else { throw StorageFailure.invalid("payload replaced during write batch") }
 						current = inspected
 					}
-					if current != record.stamps[range.file] {
-						profile?.count(record.stamps[range.file] == nil ? "coalescedMismatchAbsent" : "coalescedMismatchRecorded")
-						try invalidateChangedFiles(external: record.stamps[range.file] != nil, origin: "coalesced")
+					if firstWriteChunk {
+						firstWriteChunk = false
+						if !current.sameContent(record.stamps[range.file]) {
+							profile?.count(record.stamps[range.file] == nil ? "coalescedMismatchAbsent" : "coalescedMismatchRecorded")
+							try invalidateChangedFiles(external: record.stamps[range.file] != nil, origin: "coalesced")
+						}
 					}
 				}
 				profile?.enter(.postwriteStamping)

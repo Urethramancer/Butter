@@ -221,6 +221,12 @@ extension StorageState {
 			let source = try? StorageDirectory(URL(fileURLWithPath: journal.before.destination), create: false),
 			let identity = try? source.identity() else { return }
 		var obsolete: Set<String> = []
+		for index in journal.before.paths.indices where !layout.files[index].pad && !journal.before.spilled[index] {
+			var parent = (journal.before.paths[index] as NSString).deletingLastPathComponent
+			while !parent.isEmpty, obsolete.insert(parent).inserted {
+				parent = (parent as NSString).deletingLastPathComponent
+			}
+		}
 		for entry in journal.entries where entry.removeSource && entry.sourceRoot == journal.before.destination &&
 			entry.destinationRoot == journal.after.destination && identity.sameFile(entry.sourceDirectory) {
 			var parent = (entry.source as NSString).deletingLastPathComponent
@@ -236,6 +242,13 @@ extension StorageState {
 		guard journal.before.destination == journal.after.destination, journal.trashStaged == nil,
 			let identity = try? payload.identity() else { return }
 		var obsolete: Set<String> = []
+		for index in journal.before.paths.indices where !layout.files[index].pad && !journal.before.spilled[index] &&
+			journal.before.paths[index] != journal.after.paths[index] {
+			var parent = (journal.before.paths[index] as NSString).deletingLastPathComponent
+			while !parent.isEmpty, obsolete.insert(parent).inserted {
+				parent = (parent as NSString).deletingLastPathComponent
+			}
+		}
 		for entry in journal.entries where entry.removeSource && entry.sourceRoot == journal.before.destination &&
 			entry.destinationRoot == entry.sourceRoot && identity.sameFile(entry.sourceDirectory) &&
 			entry.source == journal.before.paths[entry.index] && entry.destination == journal.after.paths[entry.index] && entry.source != entry.destination {
@@ -246,7 +259,7 @@ extension StorageState {
 		}
 		guard !obsolete.isEmpty else { return }
 		var retained: Set<String> = []
-		for index in journal.after.paths.indices where !layout.files[index].pad {
+		for index in journal.after.paths.indices where !layout.files[index].pad && !journal.after.spilled[index] {
 			var parent = (journal.after.paths[index] as NSString).deletingLastPathComponent
 			while !parent.isEmpty, retained.insert(StorageLayout.pathKey(parent)).inserted {
 				parent = (parent as NSString).deletingLastPathComponent

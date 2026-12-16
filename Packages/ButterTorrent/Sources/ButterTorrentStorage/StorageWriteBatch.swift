@@ -177,7 +177,7 @@ extension StorageState {
 						guard let inspected = try directory.inspect(path), inspected.sameFile(openedStamp) else { throw StorageFailure.invalid("payload replaced during write batch") }
 						current = inspected
 					}
-					if current != record.stamps[segment.file] {
+					if !current.sameContent(record.stamps[segment.file]) {
 						profile?.count(record.stamps[segment.file] == nil ? "ordinaryMismatchAbsent" : "ordinaryMismatchRecorded")
 						try invalidateChangedFiles(external: record.stamps[segment.file] != nil, origin: "ordinary")
 					}

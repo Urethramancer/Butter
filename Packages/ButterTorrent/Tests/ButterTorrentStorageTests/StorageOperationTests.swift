@@ -131,4 +131,34 @@ import ButterTorrentMetadata
 			}
 		}
 	}
+	@Test func renamePrunesDirectoryContainingOnlyDSStore() async throws {
+		try await storageFixture { root in
+			let (metadata, bytes) = try storageMetadata(root), destination = root.appendingPathComponent("download")
+			let storage = try await TorrentStorage.open(metadata: metadata, destination: destination, stateDirectory: root.appendingPathComponent("state"))
+			try await storage.importFiles(from: root)
+			let dsStore = destination.appendingPathComponent("source/.DS_Store")
+			try Data([0, 0, 0, 1]).write(to: dsStore)
+			try await storage.rename([0: "renamed/a", 2: "renamed/b"])
+			#expect(try Data(contentsOf: destination.appendingPathComponent("renamed/a")) == bytes)
+			#expect(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("source").path))
+			try await storage.shutdown()
+		}
+	}
+	@Test func metadataOnlyXattrChangeDoesNotInvalidateVerifiedPieces() async throws {
+		try await storageFixture { root in
+			let (metadata, _) = try storageMetadata(root), destination = root.appendingPathComponent("download")
+			let storage = try await TorrentStorage.open(metadata: metadata, destination: destination, stateDirectory: root.appendingPathComponent("state"))
+			try await storage.importFiles(from: root)
+			for piece in 0..<storage.layout.pieceCount { #expect(try await storage.verify(piece: piece)) }
+			let before = try await storage.snapshot()
+			#expect(before.verifiedPieces.count == storage.layout.pieceCount)
+			let target = destination.appendingPathComponent("source/a").path
+			let value: [UInt8] = [1, 2, 3, 4]
+			#expect(setxattr(target, "com.apple.FinderInfo.test", value, value.count, 0, 0) == 0)
+			let after = try await storage.snapshot()
+			#expect(after.verifiedPieces == before.verifiedPieces)
+			#expect(after.integrityGeneration == before.integrityGeneration)
+			try await storage.shutdown()
+		}
+	}
 }
