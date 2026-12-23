@@ -96,6 +96,7 @@ struct TransferFile: Codable, Identifiable {
 	var done: Int64
 	var selected: Bool
 	var pad: Bool
+	var priority: TransferPriority = .normal
 	var id: Int { index }
 }
 struct TrackerSnapshot: Codable, Hashable { var url: String; var message: String }

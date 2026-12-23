@@ -187,6 +187,7 @@ public actor TCPTransfer {
 	var completionCheckpoint: Task<Void, Error>?
 	var completionDurable = false
 	let hasExistingPayload: Bool
+	let selectedFiles: [Bool]
 	var locallyChecked: PieceBitfield
 	var pendingLocalChecks: PieceBitfield
 	var backgroundRecoveryCursor = 0
@@ -222,7 +223,9 @@ public actor TCPTransfer {
 			}
 			offset += file.size
 		}
-		picker = PiecePicker(layout: storage.layout, wanted: wanted, completed: initial.verifiedPieces, lengths: storage.merkleIndex.pieces.mapValues(\.length))
+		selectedFiles = initial.selected
+		let piecePriorities = Self.piecePriorities(layout: storage.layout, pieceLength: metadata.pieceLength, selected: initial.selected, priorities: initial.priorities)
+		picker = PiecePicker(layout: storage.layout, wanted: wanted, completed: initial.verifiedPieces, lengths: storage.merkleIndex.pieces.mapValues(\.length), priorities: piecePriorities)
 		hasExistingPayload = initial.hasExistingPayload; locallyChecked = try PieceBitfield(count: storage.layout.pieceCount)
 		pendingLocalChecks = try PieceBitfield(count: storage.layout.pieceCount, bytes: initial.uncheckedPieces)
 		hashReady = hashes; wantedHashesReady = wanted.isSubset(of: hashes)
@@ -243,6 +246,23 @@ public actor TCPTransfer {
 		await transfer.scheduleBackgroundRecovery()
 		await transfer.startWebSeeds(client: webSeedClient ?? WebSeedClient(transport: NetworkHTTPTransport(clock: clock, addressFilter: configuration.addressFilter, userAgent: configuration.identity.userAgent), clock: clock, maximumBytes: 16384), admission: resources.web)
 		return transfer
+	}
+	static func piecePriorities(layout: StorageLayout, pieceLength: Int64, selected: [Bool], priorities: [StorageFilePriority]) -> [UInt8] {
+		var result = Array(repeating: UInt8(StorageFilePriority.low.rawValue), count: layout.pieceCount)
+		var offset: Int64 = 0
+		for file in layout.files {
+			if !file.pad, selected[file.index], file.size > 0 {
+				let first = Int(offset / pieceLength), last = Int((offset + file.size - 1) / pieceLength)
+				let value = UInt8(priorities[file.index].rawValue)
+				for piece in first...last where value > result[piece] { result[piece] = value }
+			}
+			offset += file.size
+		}
+		return result
+	}
+	public func setPriorities(_ priorities: [StorageFilePriority]) {
+		guard priorities.count == storage.layout.files.count else { return }
+		picker.setPriorities(Self.piecePriorities(layout: storage.layout, pieceLength: metadata.pieceLength, selected: selectedFiles, priorities: priorities))
 	}
 	private func flushInitialCompletion() async throws {
 		if picker.complete {

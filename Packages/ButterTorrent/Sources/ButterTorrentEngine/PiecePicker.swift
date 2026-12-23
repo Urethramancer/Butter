@@ -77,13 +77,23 @@ struct PiecePicker {
 	private(set) var active: [Int: Active] = [:]
 	private var peers: [UUID: PieceBitfield] = [:]
 	private(set) var availability: [Int]
-	init(layout: StorageLayout, wanted: Set<Int>, completed: Set<Int>, maximumActive: Int = 8, lengths: [Int: Int] = [:]) {
+	private(set) var priorities: [UInt8]
+	private var hasCustomPriorities: Bool
+	init(layout: StorageLayout, wanted: Set<Int>, completed: Set<Int>, maximumActive: Int = 8, lengths: [Int: Int] = [:], priorities: [UInt8]? = nil) {
 		self.layout = layout; self.wanted = wanted; self.completed = completed; self.maximumActive = maximumActive
 		missingWanted = wanted.reduce(0) { $0 + (completed.contains($1) ? 0 : 1) }
 		availability = Array(repeating: 0, count: layout.pieceCount)
+		let resolved = priorities?.count == layout.pieceCount ? priorities! : Array(repeating: UInt8(StorageFilePriority.normal.rawValue), count: layout.pieceCount)
+		self.priorities = resolved
+		hasCustomPriorities = resolved.contains { $0 != UInt8(StorageFilePriority.normal.rawValue) }
 		self.lengths = lengths
 		allPiecesWanted = wanted.count == layout.pieceCount && wanted.allSatisfy { (0..<layout.pieceCount).contains($0) }
 		if allPiecesWanted { advanceCompletedPrefix() }
+	}
+	mutating func setPriorities(_ priorities: [UInt8]) {
+		guard priorities.count == layout.pieceCount else { return }
+		self.priorities = priorities
+		hasCustomPriorities = priorities.contains { $0 != UInt8(StorageFilePriority.normal.rawValue) }
 	}
 	var complete: Bool { missingWanted == 0 }
 	mutating func update(_ peer: UUID, bits: PieceBitfield) {
@@ -130,7 +140,8 @@ struct PiecePicker {
 	mutating func allocate(_ peer: UUID, limit: Int, now: TimeInterval, eligible: Set<Int>? = nil, allowed: Set<Int>? = nil, suggestions: Set<Int> = [], excluding: Set<Int> = []) -> [PeerBlock] {
 		guard let bits = peers[peer], limit > 0 else { return [] }
 		let permitted: (Int) -> Bool = { !excluding.contains($0) && bits.contains($0) && (eligible?.contains($0) ?? true) && (allowed?.contains($0) ?? true) }
-		let order: (Int, Int) -> Bool = { [availability] in
+		let order: (Int, Int) -> Bool = { [availability, priorities] in
+			if priorities[$0] != priorities[$1] { return priorities[$0] > priorities[$1] }
 			if availability[$0] != availability[$1] { return availability[$0] < availability[$1] }
 			if suggestions.contains($0) != suggestions.contains($1) { return suggestions.contains($0) }; return $0 < $1
 		}
@@ -186,8 +197,9 @@ struct PiecePicker {
 			fresh.insert(piece, at: position)
 			if fresh.count > capacity { fresh.removeLast() }
 			// The requesting peer supplies availability >= 1. In ascending index order,
-			// no later unsuggested piece can beat a full prefix at that minimum rarity.
-			if ascending && suggestions.isEmpty && fresh.count == capacity && availability[fresh.last!] == 1 { break }
+			// no later unsuggested piece can beat a full prefix at maximum priority and minimum rarity.
+			let maxPriority = hasCustomPriorities ? UInt8(StorageFilePriority.high.rawValue) : UInt8(StorageFilePriority.normal.rawValue)
+			if ascending && suggestions.isEmpty && fresh.count == capacity && availability[fresh.last!] == 1 && priorities[fresh.last!] == maxPriority { break }
 		}
 		return fresh
 	}

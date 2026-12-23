@@ -357,6 +357,7 @@ final class StorageState: @unchecked Sendable {
 		if let checkpointError { throw checkpointError }
 		if !hasJournal { try invalidateChangedFiles() }
 		return StorageSnapshot(hasExistingPayload: record.stamps.contains { ($0?.size ?? 0) > 0 }, destination: payload.url, paths: record.paths, selected: record.selected,
+			priorities: record.filePriorities(count: layout.files.count),
 			integrityGeneration: integrityGeneration, pendingVerificationCount: verificationPending.reduce(0) { $0 + $1.nonzeroBitCount }, uncheckedPieces: uncheckedPieces,
 			verifiedPieces: hasJournal ? [] : Set((0..<layout.pieceCount).filter { record.contains($0) }), downloaded: record.downloaded, uploaded: record.uploaded,
 			corruptBytes: record.corruptBytes ?? 0, redundantBytes: record.redundantBytes ?? 0,

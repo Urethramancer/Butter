@@ -127,6 +127,12 @@ public actor ManagedTransfer {
 			}
 		}
 	}
+	public func setPriorities(_ priorities: [StorageFilePriority]) async throws {
+		try await serial {
+			try await self.storage.setPriorities(priorities)
+			await self.transfer?.setPriorities(priorities)
+		}
+	}
 	public func recheck(files: [Int]? = nil) async throws {
 		let pieces: [Int]
 		if let files {

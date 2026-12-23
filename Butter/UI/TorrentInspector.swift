@@ -80,6 +80,10 @@ struct FileNode: Identifiable {
 		for file in files where file.selected { selected += 1 }
 		return selected == files.count ? .on : selected == 0 ? .off : .mixed
 	}
+	var priority: TransferPriority? {
+		guard let first = files.first?.priority else { return .normal }
+		return files.allSatisfy({ $0.priority == first }) ? first : nil
+	}
 	func matches(_ search: String) -> Bool { search.isEmpty || files.contains { $0.path.localizedCaseInsensitiveContains(search) || $0.original.localizedCaseInsensitiveContains(search) } }
 	private final class Builder {
 		let name: String
@@ -202,8 +206,29 @@ struct FileNodeRow: View {
 						}
 						if node.original != node.path { Text("Original: \((node.original as NSString).lastPathComponent)").font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
 					}
-					Spacer(); Text(bytes(node.files.reduce(0) { $0 + $1.size })).font(.caption2).foregroundStyle(.secondary)
+					Spacer()
+					if node.priority == .high {
+						Image(systemName: "arrow.up.circle.fill").font(.caption2).foregroundStyle(Color.accentColor).help("High priority")
+					} else if node.priority == .low {
+						Image(systemName: "arrow.down.circle").font(.caption2).foregroundStyle(.secondary).help("Low priority")
+					} else if node.priority == nil {
+						Image(systemName: "arrow.up.arrow.down.circle").font(.caption2).foregroundStyle(.secondary).help("Mixed file priorities")
+					}
+					Text(bytes(node.files.reduce(0) { $0 + $1.size })).font(.caption2).foregroundStyle(.secondary)
 				}.contextMenu {
+					Menu("Priority") {
+						ForEach(TransferPriority.allCases.reversed()) { priority in
+							Button {
+								let indices = Set(node.files.map(\.index))
+								let priorities = torrent.files.map { indices.contains($0.index) ? priority.rawValue : $0.priority.rawValue }
+								Task { await store.command("priorities", id: torrent.id, extra: ["priorities": priorities]) }
+							} label: {
+								if node.priority == priority { Label(priority.label, systemImage: "checkmark") }
+								else { Text(priority.label) }
+							}
+						}
+					}
+					Divider()
 					Button("Verify Local Data") { Task { await store.command("recheck", id: torrent.id, extra: ["files": node.files.map(\.index)]) } }.help("Hash complete pieces overlapping these files, including shared boundary bytes.")
 					Button("Rename Local \(node.isFolder ? "Folder" : "File")") { store.renamePath(node.path, torrent: torrent) }.help("Rename local contents while preserving the original torrent metadata.")
 					if !node.isFolder, let file = node.files.first, !file.pad {

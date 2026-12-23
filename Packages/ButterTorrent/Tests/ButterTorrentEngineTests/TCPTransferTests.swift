@@ -282,6 +282,25 @@ import ButterTorrentNetworking
 		#expect(quarter(0.5, wait: 0.010, payload: 65_536) == 32)
 		#expect(window.record(start: 0.75, end: 1.75, payload: 262_144) == 32)
 	}
+	@Test func piecePickerPrefersHigherPriorityFilesAndPromotesSharedBoundaryPieces() throws {
+		let fixture = try TransferFixture(lengths: [32768, 32768, 32768, 32768], pieceLength: 32768)
+		let layout = try StorageLayout(metadata: fixture.metadata)
+		let priorities = TCPTransfer.piecePriorities(layout: layout, pieceLength: 32768, selected: [true, true, true, true], priorities: [.low, .normal, .high, .low])
+		#expect(priorities == [0, 1, 2, 0])
+		var picker = PiecePicker(layout: layout, wanted: Set(0..<4), completed: [], maximumActive: 1, priorities: priorities)
+		let peer = UUID()
+		var bits = try PieceBitfield(count: 4)
+		for piece in 0..<4 { bits.insert(piece) }
+		picker.update(peer, bits: bits)
+		let first = picker.allocate(peer, limit: 1, now: 0)
+		#expect(first.first?.piece == 2)
+		// Dynamically raising file 3 to high priority should promote piece 3 ahead of normal/low pieces.
+		let updated = TCPTransfer.piecePriorities(layout: layout, pieceLength: 32768, selected: [true, true, true, true], priorities: [.low, .normal, .normal, .high])
+		picker.setPriorities(updated)
+		_ = picker.verified(2, valid: true)
+		let second = picker.allocate(peer, limit: 1, now: 1)
+		#expect(second.first?.piece == 3)
+	}
 	private func checkRequestWindow(remoteLimit: Int, configured: Int, pieceLength: Int, expectedRequests: Int? = nil) async throws {
 		let fixture = try TransferFixture(lengths: [2097152, 0, 0, 0], pieceLength: pieceLength)
 		do {

@@ -356,6 +356,15 @@ public actor TorrentSession {
 			} catch { entry.error = error.localizedDescription; throw error }
 		}
 	}
+	public func setFilePriorities(id: String, priorities: [StorageFilePriority]) async throws {
+		try await serial(id: id) {
+			let entry = try self.entry(id)
+			do {
+				try await entry.owner.setPriorities(priorities)
+				entry.last = try await entry.owner.snapshot(); entry.error = ""
+			} catch { entry.error = error.localizedDescription; throw error }
+		}
+	}
 	public func repairFile(id: String, index: Int, source: URL) async throws -> StorageRepairResult {
 		try await repair(id: id) { try await $0.repairFile(index, from: source) }
 	}

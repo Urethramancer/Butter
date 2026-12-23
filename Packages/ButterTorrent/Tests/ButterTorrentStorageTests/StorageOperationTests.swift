@@ -161,4 +161,24 @@ import ButterTorrentMetadata
 			try await storage.shutdown()
 		}
 	}
+	@Test func filePrioritiesPersistAcrossReopenAndValidateCount() async throws {
+		try await storageFixture { root in
+			let (metadata, _) = try storageMetadata(root)
+			let destination = root.appendingPathComponent("data"), state = root.appendingPathComponent("state")
+			let storage = try await TorrentStorage.open(metadata: metadata, destination: destination, stateDirectory: state)
+			let count = storage.layout.files.count
+			#expect(try await storage.snapshot().priorities == Array(repeating: .normal, count: count))
+			await #expect(throws: StorageFailure.invalid("priority count")) { try await storage.setPriorities([.high]) }
+			var updated = Array(repeating: StorageFilePriority.normal, count: count)
+			updated[0] = .high
+			if let lastNonPad = storage.layout.files.lastIndex(where: { !$0.pad }), lastNonPad > 0 { updated[lastNonPad] = .low }
+			try await storage.setPriorities(updated)
+			let expected = updated.enumerated().map { storage.layout.files[$0.offset].pad ? StorageFilePriority.normal : $0.element }
+			#expect(try await storage.snapshot().priorities == expected)
+			try await storage.shutdown()
+			let reopened = try await TorrentStorage.open(metadata: metadata, destination: destination, stateDirectory: state)
+			#expect(try await reopened.snapshot().priorities == expected)
+			try await reopened.shutdown()
+		}
+	}
 }

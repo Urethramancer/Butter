@@ -65,6 +65,7 @@ final class SwiftEngineClient: EngineOperations, @unchecked Sendable {
 			case "repairFile": return try JSONEncoder().encode(await session.repairFile(id: id, index: input.integer("index"), source: input.absolutePath("source")))
 			case "repairFolder": return try JSONEncoder().encode(await session.repairFolder(id: id, folder: input.absolutePath("folder")))
 			case "select": try await session.changeStorage(id: id, change: .select(input.selection(required: true)!))
+			case "priorities": try await session.setFilePriorities(id: id, priorities: input.priorities())
 			case "rename": try await session.changeStorage(id: id, change: .rename(input.renames()))
 			case "move": try await session.changeStorage(id: id, change: .move(input.absolutePath("destination")))
 			case "tracker": try await session.appendTracker(id: id, tracker: input.text("tracker"))
@@ -114,6 +115,14 @@ private struct NativeCommandPayload {
 		guard let value = fields["selected"] else { if required { throw MetadataError.invalid("selection required") }; return nil }
 		guard let list = value as? [NSNumber], list.allSatisfy({ $0.doubleValue == 0 || $0.doubleValue == 1 }) else { throw MetadataError.invalid("selection") }; return list.map(\.boolValue)
 	}
+	func priorities() throws -> [StorageFilePriority] {
+		guard let list = fields["priorities"] as? [NSNumber] else { throw MetadataError.invalid("priorities required") }
+		return try list.map { number in
+			guard number.doubleValue.isFinite, number.doubleValue.rounded() == number.doubleValue,
+				let priority = StorageFilePriority(rawValue: number.intValue) else { throw MetadataError.invalid("file priority") }
+			return priority
+		}
+	}
 	func indices() throws -> [Int]? {
 		guard let value = fields["files"] else { return nil }
 		guard let list = value as? [NSNumber], list.allSatisfy({ $0.doubleValue.isFinite && $0.doubleValue.rounded() == $0.doubleValue && $0.doubleValue >= 0 && $0.doubleValue <= Double(Int32.max) }) else { throw MetadataError.invalid("file indices") }
@@ -146,7 +155,7 @@ actor NativeSnapshotMapper {
 			let disk = row.state.storage, wire = row.state.transfer, metadata = row.metadata
 			let progress = TransferProgress(metadata: metadata, storage: disk), verified = disk.verifiedPieces
 			let count = progress.pieceCount, total = progress.total, wanted = progress.wanted, done = progress.done
-			let mappedFiles = progress.files.map { TransferFile(index: $0.metadata.index, path: $0.path, original: $0.metadata.path, size: $0.metadata.size, done: $0.done, selected: $0.selected, pad: $0.metadata.pad) }
+			let mappedFiles = progress.files.map { TransferFile(index: $0.metadata.index, path: $0.path, original: $0.metadata.path, size: $0.metadata.size, done: $0.done, selected: $0.selected, pad: $0.metadata.pad, priority: TransferPriority(rawValue: $0.priority.rawValue) ?? .normal) }
 			let sample = Sample(time: now, down: wire?.downloaded ?? disk.downloaded, up: wire?.uploaded ?? disk.uploaded)
 			let rates = speed(sample, after: transfers[row.id]); nextTransfers[row.id] = sample
 			var mappedPeers = (wire?.peers ?? []).map { peer in

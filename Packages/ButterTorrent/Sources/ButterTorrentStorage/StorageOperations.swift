@@ -52,6 +52,15 @@ extension TorrentStorage {
 			try state.perform(after: after, entries: entries, check: cancellation.check)
 		}
 	}
+	public func setPriorities(_ priorities: [StorageFilePriority]) async throws {
+		try await worker.run { [state] cancellation in
+			try state.ready(); try cancellation.check()
+			guard priorities.count == state.layout.files.count else { throw StorageFailure.invalid("priority count") }
+			let values = priorities.enumerated().map { state.layout.files[$0.offset].pad ? StorageFilePriority.normal.rawValue : $0.element.rawValue }
+			state.record.priorities = values.allSatisfy({ $0 == StorageFilePriority.normal.rawValue }) ? nil : values
+			try state.save()
+		}
+	}
 	/// Copies existing files without removing the import source or trusting their hashes.
 	public func importFiles(from directory: URL) async throws {
 		try await flush()

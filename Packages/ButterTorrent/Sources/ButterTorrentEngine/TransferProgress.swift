@@ -9,6 +9,7 @@ public struct TransferProgress: Sendable {
 		public let path: String
 		public let done: Int64
 		public let selected: Bool
+		public let priority: StorageFilePriority
 	}
 	public let total: Int64
 	public let wanted: Int64
@@ -27,7 +28,7 @@ public struct TransferProgress: Sendable {
 		var offset: Int64 = 0, wanted: Int64 = 0, done: Int64 = 0, files: [File] = []
 		for file in metadata.inspection.files {
 			let bytes = completed(offset + file.size) - completed(offset), selected = storage.selected[file.index] && !file.pad
-			files.append(File(metadata: file, path: storage.paths[file.index], done: bytes, selected: selected))
+			files.append(File(metadata: file, path: storage.paths[file.index], done: bytes, selected: selected, priority: storage.priorities[file.index]))
 			if selected { wanted += file.size; done += bytes }; offset += file.size
 		}
 		self.total = total; self.wanted = wanted; self.done = done; verifiedBytes = prefix[count]; pieceCount = count; self.files = files

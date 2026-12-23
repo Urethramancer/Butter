@@ -1,5 +1,12 @@
 import Foundation
 
+public enum StorageFilePriority: Int, Codable, Sendable, CaseIterable, Comparable {
+	case low = 0
+	case normal = 1
+	case high = 2
+	public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
 struct StorageCheckpoint: Codable {
 	var version = 1
 	var generation: UInt64 = 0
@@ -7,6 +14,7 @@ struct StorageCheckpoint: Codable {
 	var destination: String
 	var paths: [String]
 	var selected: [Bool]
+	var priorities: [Int]?
 	var spilled: [Bool]
 	var stamps: [FileStamp?]
 	var verified: Data
@@ -21,6 +29,11 @@ struct StorageCheckpoint: Codable {
 			paths.count == count, selected.count == count, spilled.count == count, stamps.count == count,
 			downloaded >= 0, uploaded >= 0, receipts.count <= 50_000,
 			verified.count == (layout.pieceCount + 7) / 8 else { throw StorageFailure.invalid("checkpoint version, identity or fields") }
+		if let priorities {
+			guard priorities.count == count, priorities.allSatisfy({ StorageFilePriority(rawValue: $0) != nil }) else {
+				throw StorageFailure.invalid("checkpoint file priorities")
+			}
+		}
 		let corrupt = corruptBytes ?? 0, redundant = redundantBytes ?? 0
 		guard corrupt >= 0, redundant >= 0, corrupt <= downloaded, redundant <= downloaded - corrupt else { throw StorageFailure.invalid("checkpoint payload counters") }
 		guard Set(receipts).count == receipts.count, receipts.allSatisfy({ $0.hasPrefix("/") && !$0.utf8.contains(0) && $0.utf8.count <= 4096 }) else { throw StorageFailure.invalid("Trash receipts") }
@@ -32,6 +45,10 @@ struct StorageCheckpoint: Codable {
 			if layout.files[index].pad && (selected[index] || spilled[index]) { throw StorageFailure.invalid("padding selection") }
 		}
 		try StorageLayout.validatePaths(paths.indices.filter { !layout.files[$0].pad }.map { paths[$0] })
+	}
+	func filePriorities(count: Int) -> [StorageFilePriority] {
+		guard let priorities, priorities.count == count else { return Array(repeating: .normal, count: count) }
+		return priorities.map { StorageFilePriority(rawValue: $0) ?? .normal }
 	}
 	func contains(_ piece: Int) -> Bool { verified[piece / 8] & (128 >> (piece % 8)) != 0 }
 	mutating func set(_ piece: Int, _ value: Bool) {
@@ -51,6 +68,7 @@ public struct StorageSnapshot: Sendable {
 	public let destination: URL
 	public let paths: [String]
 	public let selected: [Bool]
+	public let priorities: [StorageFilePriority]
 	public let integrityGeneration: UInt64
 	public let pendingVerificationCount: Int
 	public let uncheckedPieces: Data
