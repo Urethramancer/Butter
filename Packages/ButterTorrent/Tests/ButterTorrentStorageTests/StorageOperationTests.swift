@@ -181,4 +181,33 @@ import ButterTorrentMetadata
 			try await reopened.shutdown()
 		}
 	}
+	@Test func cancelledOrMetadataOnlyTrustedReadPreservesVerifiedPiece() async throws {
+		try await storageFixture { root in
+			let (metadata, bytes) = try storageMetadata(root)
+			let state = try StorageState(metadata: metadata, layout: StorageLayout(metadata: metadata), destination: root.appendingPathComponent("data"), stateDirectory: root.appendingPathComponent("state"), selected: nil, coordinator: StorageCoordinator(), readPolicy: .trustedVerified, event: { _ in }, check: {})
+			try state.write(piece: 0, offset: 0, data: bytes.prefix(16384), check: {})
+			#expect(try state.verify(piece: 0, check: {}))
+			let generation = state.integrityGeneration
+			// A cancelled upload read must not clear the verified bit.
+			#expect(throws: CancellationError.self) {
+				_ = try state.verifiedPiece(0, check: { throw CancellationError() })
+			}
+			#expect(state.record.contains(0))
+			#expect(try state.snapshot().verifiedPieces == [0])
+			// A metadata-only xattr change during a trusted upload read must succeed and keep the verified bit.
+			let file = root.appendingPathComponent("data/source/a")
+			var touched = false
+			let read = try state.verifiedPiece(0, check: {
+				if !touched {
+					touched = true
+					let value = Data("finder-tag".utf8)
+					_ = value.withUnsafeBytes { setxattr(file.path, "com.apple.quarantine.test", $0.baseAddress, $0.count, 0, 0) }
+				}
+			})
+			#expect(touched)
+			#expect(read == bytes.prefix(16384))
+			#expect(state.record.contains(0))
+			#expect(state.integrityGeneration == generation)
+		}
+	}
 }

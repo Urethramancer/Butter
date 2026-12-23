@@ -376,7 +376,10 @@ final class StorageState: @unchecked Sendable {
 				let checked = try checkedPiece(piece, range: offset..<(offset + count), before: before, check: check)
 				guard checked.valid else { throw StorageFailure.invalid("verified payload failed its hash") }
 				return checked.bytes
-			} catch { record.set(piece, false); throw error }
+			} catch {
+				if !(error is CancellationError) { invalidateReadPiece(piece) }
+				throw error
+			}
 		}
 		let raw = count > 0 ? malloc(count) : nil
 		if count > 0, raw == nil { throw diskError("Cannot allocate read buffer", code: ENOMEM) }
@@ -494,11 +497,24 @@ final class StorageState: @unchecked Sendable {
 			if readPolicy == .trustedVerified { return try trustedBytes(piece, offset: 0, count: length, before: before, check: check) }
 			let result = try checkedPiece(piece, range: 0..<length, before: before, check: check)
 			guard result.valid else { throw StorageFailure.invalid("verified payload failed its hash") }; return result.bytes
-		} catch { record.set(piece, false); throw error }
+		} catch {
+			if !(error is CancellationError) { invalidateReadPiece(piece) }
+			throw error
+		}
+	}
+	private func invalidateReadPiece(_ piece: Int) {
+		record.set(piece, false)
+		let mask = UInt8(128 >> (piece % 8))
+		recoveryChecked[piece / 8] &= ~mask
+		verificationPending[piece / 8] |= mask
+	}
+	private func observationsMatchContent(_ lhs: [StorageFileObservation], _ rhs: [StorageFileObservation]) -> Bool {
+		guard lhs.count == rhs.count else { return false }
+		return zip(lhs, rhs).allSatisfy { $0.index == $1.index && $0.generation == $1.generation && $0.stamp.sameContent($1.stamp) }
 	}
 	private func trustedBytes(_ piece: Int, offset: Int, count: Int, before: [StorageFileObservation], check: () throws -> Void) throws -> Data {
 		let bytes = try read(piece: piece, offset: offset, count: count, verifiedOnly: false, check: check)
-		guard try observe(piece: piece) == before else { throw StorageFailure.invalid("payload changed during read") }
+		guard observationsMatchContent(try observe(piece: piece), before) else { throw StorageFailure.invalid("payload changed during read") }
 		return bytes
 	}
 	private func checkedPiece(_ piece: Int, range: Range<Int>? = nil, before: [StorageFileObservation], check: () throws -> Void) throws -> (valid: Bool, bytes: Data) {
