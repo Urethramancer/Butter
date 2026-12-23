@@ -40,7 +40,7 @@ actor PeerCandidateQueue<Item: Hashable & Sendable> {
 	private func run() async {
 		let connect = connect
 		await withTaskGroup(of: Void.self) { group in
-			for _ in 0..<2 { if let item = next() { group.addTask { await connect(item) } } }
+			for _ in 0..<8 { if let item = next() { group.addTask { await connect(item) } } }
 			while await group.next() != nil {
 				if Task.isCancelled { group.cancelAll(); break }
 				if let item = next() { group.addTask { await connect(item) } }

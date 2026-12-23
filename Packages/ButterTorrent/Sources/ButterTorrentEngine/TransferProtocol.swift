@@ -111,8 +111,10 @@ extension TCPTransfer {
 			if hashOwners[request] == id { hashOwners[request] = nil }; peer.retryAfter = now + configuration.requestTimeout
 			peer.hashRequestSize = 2
 		case .port(let port):
-			guard peer.features.dht, !metadata.inspection.private, port > 0, let remote = peer.session.stream.remoteEndpoint else { throw PeerFailure.invalid("DHT port policy") }
-			nodeDiscovery.yield(NetworkEndpoint(address: remote.address, port: UInt16(port)))
+			guard peer.features.dht, !metadata.inspection.private else { throw PeerFailure.invalid("DHT port policy") }
+			if port > 0, let remote = peer.session.stream.remoteEndpoint {
+				nodeDiscovery.yield(NetworkEndpoint(address: remote.address, port: UInt16(port)))
+			}
 		case .piece(let piece, let offset, let bytes):
 			let block = PeerBlock(piece: piece, offset: offset, length: bytes.count)
 			try acceptPayload(peer, block: block, now: now)
@@ -281,7 +283,13 @@ extension TCPTransfer {
 			if let peer = peers[id] { peer.pending.remove(block); remember(peer, block: block); try? send(id, .cancel(block)); timedOut.insert(id) }
 		}
 		for id in timedOut {
-			if let peer = peers[id] { peer.timeouts += 1; peer.retryAfter = now + configuration.requestTimeout; if peer.timeouts >= 2 { drop(id, error: PeerFailure.invalid("repeated request timeout")) } }
+			if let peer = peers[id] {
+				if now >= peer.retryAfter {
+					peer.timeouts += 1
+					peer.retryAfter = now + configuration.requestTimeout
+					if peer.timeouts >= 3 { drop(id, error: PeerFailure.invalid("repeated request timeout")) }
+				}
+			}
 		}
 		for (id, peer) in peers {
 			if peer.peerID == nil, now - peer.connectedAt >= 10 { drop(id, error: NetworkFailure.timedOut, retryIdentity: true); continue }

@@ -407,5 +407,33 @@ private func batchMetadata(fileCount: Int, fileSize: Int, pieceLength: Int = 163
 			#expect(try Data(contentsOf: root.appendingPathComponent("data/bundle/file-0")) == bytes)
 		}
 	}
+	@Test(arguments: [false, true]) func cancelledWriteRefreshesFileStampAndPreservesVerifiedPieces(_ coalescing: Bool) async throws {
+		try await storageFixture { root in
+			let (metadata, bytes) = try batchMetadata(fileCount: 1, fileSize: 98304, pieceLength: 32768)
+			let state = try StorageState(metadata: metadata, layout: StorageLayout(metadata: metadata), destination: root.appendingPathComponent("data"), stateDirectory: root.appendingPathComponent("state"), selected: nil, coordinator: StorageCoordinator(), event: { _ in }, check: {})
+			try state.write(piece: 0, offset: 0, data: bytes.prefix(32768), check: {})
+			#expect(try state.verify(piece: 0, check: {}))
+			let generation = state.integrityGeneration
+			let file = root.appendingPathComponent("data/bundle/file-0")
+			// Write piece 1 and piece 2 so the file grows on the first chunk, then cancel mid-batch.
+			let writes = [
+				StorageWrite(piece: 1, offset: 0, data: bytes[32768..<49152]),
+				StorageWrite(piece: 2, offset: 0, data: bytes[65536..<81920])
+			]
+			var cancelled = false
+			#expect(throws: CancellationError.self) {
+				try state.writeOperations(writes, maximumBytes: 262144, maximumCount: 16, coalescing: coalescing, check: {
+					if !cancelled, (try? Data(contentsOf: file).count) == 49152 {
+						cancelled = true
+						throw CancellationError()
+					}
+				})
+			}
+			#expect(cancelled)
+			let snapshot = try state.snapshot()
+			#expect(snapshot.verifiedPieces == [0])
+			#expect(state.integrityGeneration == generation)
+		}
+	}
 
 }

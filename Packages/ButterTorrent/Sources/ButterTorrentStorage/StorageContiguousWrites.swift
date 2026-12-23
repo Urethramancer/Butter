@@ -56,6 +56,7 @@ extension StorageState {
 		for range in ranges { profile?.histogram("contiguousBytes", range.bytes.count) }
 		var firstBatchFile = -1, firstBatchStamp: FileStamp?
 		var extraBatchStamps: [Int: FileStamp] = [:]
+		var activeFile: (index: Int, directory: StorageDirectory, fd: Int32, touched: Bool)?
 		do {
 			for range in ranges {
 				profile?.enter(.prewriteChecks)
@@ -66,6 +67,7 @@ extension StorageState {
 				let existingBatchStamp = range.file == firstBatchFile ? firstBatchStamp : extraBatchStamps[range.file]
 				let initialStamp = range.file == initialSingleFile ? initialSingleStamp : (initialStamps[range.file] ?? nil)
 				let (file, openedStamp, verifiedStamp) = try acquireWriteFile(range.file, directory: directory, path: path, batchStamp: existingBatchStamp, initialStamp: initialStamp, profile: profile)
+				activeFile = (range.file, directory, file, record.stamps[range.file] == nil)
 				if existingBatchStamp == nil {
 					if firstBatchFile < 0 { firstBatchFile = range.file; firstBatchStamp = openedStamp }
 					else { extraBatchStamps[range.file] = openedStamp }
@@ -95,14 +97,20 @@ extension StorageState {
 							profile?.count(record.stamps[range.file] == nil ? "coalescedMismatchAbsent" : "coalescedMismatchRecorded")
 							try invalidateChangedFiles(external: record.stamps[range.file] != nil, origin: "coalesced")
 						}
+						activeFile?.touched = true
 					}
 				}
 				profile?.enter(.postwriteStamping)
 				let finalStamp = try directory.stamp(file)
 				record.stamps[range.file] = finalStamp
 				openWriteFiles[range.file] = (file, finalStamp)
+				activeFile = nil
 			}
 		} catch {
+			if error is CancellationError, let active = activeFile, active.touched,
+				let current = try? active.directory.stamp(active.fd) {
+				record.stamps[active.index] = current
+			}
 			closeOpenWriteFiles(profile: profile)
 			pieceAssembly.clear()
 			throw error

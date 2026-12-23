@@ -6,16 +6,16 @@ import Testing
 	@Test func resettingDrainsOldConnectorsAndDiscardsPendingContacts() async throws {
 		let recorder = CandidateRecorder(blocked: true), queue = PeerCandidateQueue<Int> { await recorder.connect($0) }
 		await queue.enqueue(Array(0..<100))
-		try await eventually { await recorder.active == 2 }
+		try await eventually { await recorder.active == 8 }
 		await withTaskGroup(of: Void.self) { group in
 			for _ in 0..<3 { group.addTask { await queue.reset() } }
 		}
-		#expect(await recorder.active == 0); #expect(await recorder.cancelled == 2)
+		#expect(await recorder.active == 0); #expect(await recorder.cancelled == 8)
 		await queue.enqueue([4000])
-		try await eventually { await recorder.calls.count == 3 }
+		try await eventually { await recorder.calls.count == 9 }
 		#expect(await recorder.calls.last == 4000)
 		await queue.stop()
-		#expect(await recorder.cancelled == 3)
+		#expect(await recorder.cancelled == 9)
 	}
 	@Test func excessCandidatesStayBoundedAndPendingDuplicatesAreCoalesced() async throws {
 		let recorder = CandidateRecorder(), queue = PeerCandidateQueue<Int> { await recorder.connect($0) }
@@ -25,12 +25,12 @@ import Testing
 		let calls = await recorder.calls
 		#expect(calls.count == 2000 && Set(calls).count == 2000)
 	}
-	@Test func stoppingCancelsBothConnectorsAndRejectsLaterCandidates() async throws {
+	@Test func stoppingCancelsAllConnectorsAndRejectsLaterCandidates() async throws {
 		let recorder = CandidateRecorder(blocked: true), queue = PeerCandidateQueue<Int> { await recorder.connect($0) }
 		await queue.enqueue(Array(0..<3000))
-		try await eventually { await recorder.active == 2 }
+		try await eventually { await recorder.active == 8 }
 		await queue.stop(); await queue.enqueue([4000]); await queue.stop()
-		#expect(await recorder.active == 0); #expect(await recorder.calls.count == 2); #expect(await recorder.cancelled == 2)
+		#expect(await recorder.active == 0); #expect(await recorder.calls.count == 8); #expect(await recorder.cancelled == 8)
 	}
 }
 

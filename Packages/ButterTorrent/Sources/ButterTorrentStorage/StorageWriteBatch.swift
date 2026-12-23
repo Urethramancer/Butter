@@ -153,6 +153,7 @@ extension StorageState {
 			let scratchRange = try writeContiguousRanges(writes, segments: segments, verifiedPiece: verifiedPiece, initialSingleFile: initialSingleFile, initialSingleStamp: initialSingleStamp, initialStamps: initialStamps, check: checked); outcome = "succeeded"; return scratchRange
 		}
 		var batchStamps: [Int: FileStamp] = [:]
+		var activeFile: (index: Int, directory: StorageDirectory, fd: Int32, touched: Bool)?
 		do {
 			for index in writes.indices {
 				profile?.enter(.prewriteChecks)
@@ -167,6 +168,7 @@ extension StorageState {
 					let (directory, path) = location(segment.file)
 					let initialStamp = segment.file == initialSingleFile ? initialSingleStamp : (initialStamps[segment.file] ?? nil)
 					let (file, openedStamp, verifiedStamp) = try acquireWriteFile(segment.file, directory: directory, path: path, batchStamp: batchStamps[segment.file], initialStamp: initialStamp, profile: profile)
+					activeFile = (segment.file, directory, file, record.stamps[segment.file] == nil)
 					if batchStamps[segment.file] == nil { batchStamps[segment.file] = openedStamp }
 					profile?.enter(.prewriteChecks)
 					// Re-check even the first open: replacement can occur after the initial scan.
@@ -182,17 +184,23 @@ extension StorageState {
 						try invalidateChangedFiles(external: record.stamps[segment.file] != nil, origin: "ordinary")
 					}
 					pendingFlush.insert(segment.file)
+					activeFile?.touched = true
 					try StorageDirectory.write(write.data[cursor..<(cursor + segment.count)], to: file, offset: segment.offset, profile: profile, check: checked)
 					profile?.enter(.postwriteStamping)
 					let finalStamp = try directory.stamp(file)
 					record.stamps[segment.file] = finalStamp
 					openWriteFiles[segment.file] = (file, finalStamp)
+					activeFile = nil
 				}
 				if let pieceLength = try? layout.length(of: write.piece) {
 					pieceAssembly.record(piece: write.piece, pieceLength: pieceLength, offset: write.offset, data: write.data)
 				}
 			}
 		} catch {
+			if error is CancellationError, let active = activeFile, active.touched,
+				let current = try? active.directory.stamp(active.fd) {
+				record.stamps[active.index] = current
+			}
 			closeOpenWriteFiles(profile: profile)
 			pieceAssembly.clear()
 			throw error

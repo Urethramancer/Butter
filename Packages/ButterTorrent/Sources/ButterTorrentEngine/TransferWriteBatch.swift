@@ -20,6 +20,7 @@ extension TCPTransfer {
 		if peer.pending.remove(block) == nil {
 			guard let deadline = peer.recent.removeValue(forKey: block), deadline >= now else { throw PeerFailure.invalid("unsolicited piece block") }
 		}
+		peer.timeouts = 0
 		let bytes = Int64(block.length)
 		downloaded = min(Int64.max - bytes, downloaded) + bytes; peer.downloaded += bytes
 	}
