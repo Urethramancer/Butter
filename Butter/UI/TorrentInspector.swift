@@ -138,17 +138,57 @@ struct FileNode: Identifiable {
 	}
 }
 private struct FileTree: View {
+	@EnvironmentObject private var store: TransferStore
 	var torrent: TransferSnapshot
 	var search: String
 	@State private var collapsed = Set<String>()
 	var body: some View {
+		let store = store
+		let torrentID = torrent.id
+		let renaming = store.renamingPath
+		let actions = FileRowActions(
+			toggleExpanded: { id in
+				if collapsed.contains(id) { collapsed.remove(id) } else { collapsed.insert(id) }
+			},
+			setSelected: { indices, value in
+				guard let current = store.transfers.first(where: { $0.id == torrentID }) else { return }
+				let selected = current.files.map { indices.contains($0.index) ? (value ? 1 : 0) : ($0.selected ? 1 : 0) }
+				Task { await store.command("select", id: torrentID, extra: ["selected": selected]) }
+			},
+			setPriority: { indices, priority in
+				guard let current = store.transfers.first(where: { $0.id == torrentID }) else { return }
+				let priorities = current.files.map { indices.contains($0.index) ? priority.rawValue : $0.priority.rawValue }
+				Task { await store.command("priorities", id: torrentID, extra: ["priorities": priorities]) }
+			},
+			recheck: { indices in
+				Task { await store.command("recheck", id: torrentID, extra: ["files": indices]) }
+			},
+			rename: { path in
+				guard let current = store.transfers.first(where: { $0.id == torrentID }) else { return }
+				store.renamePath(path, torrent: current)
+			},
+			commitRename: { target, value in store.commitRenamePath(target, to: value) },
+			cancelRename: { store.cancelRenamePath() },
+			repair: { index in
+				guard let current = store.transfers.first(where: { $0.id == torrentID }) else { return }
+				store.repairFile(index, torrent: current)
+			}
+		)
 		LazyVStack(alignment: .leading, spacing: 4) {
 			ForEach(FileTreeEntry.visible(FileNode.tree(torrent.files.filter { !$0.pad }), search: search, collapsed: collapsed)) { entry in
-				FileNodeRow(node: entry.node, torrent: torrent, search: search, expanded: Binding(
-					get: { !collapsed.contains(entry.id) },
-					set: { if $0 { collapsed.remove(entry.id) } else { collapsed.insert(entry.id) } }))
-					.padding(.leading, CGFloat(entry.depth) * 16)
-					.padding(.top, 3).padding(.bottom, CGFloat(entry.bottom))
+				let target = RenamePathTarget(torrentID: torrentID, path: entry.node.path)
+				FileNodeRow(
+					state: FileRowState(
+						torrentID: torrentID,
+						node: entry.node,
+						expanded: !collapsed.contains(entry.id),
+						isRenaming: renaming == target
+					),
+					actions: actions
+				)
+				.equatable()
+				.padding(.leading, CGFloat(entry.depth) * 16)
+				.padding(.top, 3).padding(.bottom, CGFloat(entry.bottom))
 			}
 		}
 	}
@@ -174,69 +214,176 @@ struct FileTreeEntry: Identifiable {
 		return rows
 	}
 }
-struct FileNodeRow: View {
-	@EnvironmentObject private var store: TransferStore
-	var node: FileNode
-	var torrent: TransferSnapshot
-	var search: String
-	@Binding var expanded: Bool
+private struct FileRowState: Equatable {
+	var torrentID: String
+	var path: String
+	var original: String
+	var title: String
+	var isFolder: Bool
+	var selection: NSControl.StateValue
+	var priority: TransferPriority?
+	var totalSize: Int64
+	var fileIndices: [Int]
+	var repairFileIndex: Int?
+	var expanded: Bool
+	var isRenaming: Bool
+	init(torrentID: String, node: FileNode, expanded: Bool, isRenaming: Bool) {
+		self.torrentID = torrentID
+		path = node.path
+		original = node.original
+		title = node.title
+		isFolder = node.isFolder
+		selection = node.selection
+		priority = node.priority
+		totalSize = node.files.reduce(0) { $0 + $1.size }
+		fileIndices = node.files.map(\.index)
+		repairFileIndex = !node.isFolder ? node.files.first.flatMap { $0.pad ? nil : $0.index } : nil
+		self.expanded = expanded
+		self.isRenaming = isRenaming
+	}
+}
+private struct FileRowActions {
+	var toggleExpanded: (String) -> Void
+	var setSelected: (Set<Int>, Bool) -> Void
+	var setPriority: (Set<Int>, TransferPriority) -> Void
+	var recheck: ([Int]) -> Void
+	var rename: (String) -> Void
+	var commitRename: (RenamePathTarget, String) -> Void
+	var cancelRename: () -> Void
+	var repair: (Int) -> Void
+}
+private struct FileNodeRow: View, Equatable {
+	var state: FileRowState
+	var actions: FileRowActions
+	static func == (lhs: Self, rhs: Self) -> Bool { lhs.state == rhs.state }
 	var body: some View {
-		if node.matches(search) {
-			VStack(alignment: .leading, spacing: 4) {
-				HStack(spacing: 5) {
-					if node.isFolder { Button { expanded.toggle() } label: { Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2) }.buttonStyle(.plain).frame(width: 12).controlHelp("\(expanded ? "Collapse" : "Expand") folder \(node.path)").accessibilityValue(expanded ? "Expanded" : "Collapsed") } else { Spacer().frame(width: 12) }
-					MixedCheckbox(state: node.selection, label: "Download \(node.path)", identifier: "Download \(node.title)") { value in
-						let indices = Set(node.files.map(\.index)); let selected = torrent.files.map { indices.contains($0.index) ? (value ? 1 : 0) : ($0.selected ? 1 : 0) }
-						Task { await store.command("select", id: torrent.id, extra: ["selected": selected]) }
-					}.frame(width: 18, height: 18)
-					Image(systemName: node.isFolder ? "folder" : "doc").foregroundStyle(.secondary).accessibilityHidden(true)
-					VStack(alignment: .leading, spacing: 2) {
-						let target = RenamePathTarget(torrentID: torrent.id, path: node.path)
-						if store.renamingPath == target {
-							InlineRenameField(
-								initialText: node.title,
-								identifier: "local-name",
-								label: "Local \(node.isFolder ? "folder" : "file") name",
-								font: .systemFont(ofSize: NSFont.systemFontSize),
-								onCommit: { store.commitRenamePath(target, to: $0) },
-								onCancel: { store.cancelRenamePath() }
-							)
-						} else {
-							Text(node.title).lineLimit(1)
+		VStack(alignment: .leading, spacing: 4) {
+			HStack(spacing: 5) {
+				if state.isFolder {
+					Button { actions.toggleExpanded(state.path) } label: { Image(systemName: state.expanded ? "chevron.down" : "chevron.right").font(.caption2) }
+						.buttonStyle(.plain).frame(width: 12)
+						.controlHelp("\(state.expanded ? "Collapse" : "Expand") folder \(state.path)")
+						.accessibilityValue(state.expanded ? "Expanded" : "Collapsed")
+				} else { Spacer().frame(width: 12) }
+				MixedCheckbox(state: state.selection, label: "Download \(state.path)", identifier: "Download \(state.title)") { value in
+					actions.setSelected(Set(state.fileIndices), value)
+				}.frame(width: 18, height: 18)
+				Image(systemName: state.isFolder ? "folder" : "doc").foregroundStyle(.secondary).accessibilityHidden(true)
+				VStack(alignment: .leading, spacing: 2) {
+					let target = RenamePathTarget(torrentID: state.torrentID, path: state.path)
+					if state.isRenaming {
+						InlineRenameField(
+							initialText: state.title,
+							identifier: "local-name",
+							label: "Local \(state.isFolder ? "folder" : "file") name",
+							font: .systemFont(ofSize: NSFont.systemFontSize),
+							onCommit: { actions.commitRename(target, $0) },
+							onCancel: { actions.cancelRename() }
+						)
+					} else {
+						Text(state.title).lineLimit(1)
+					}
+					if state.original != state.path { Text("Original: \((state.original as NSString).lastPathComponent)").font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+					FileProgressDetail(torrentID: state.torrentID, fileIndices: state.fileIndices, totalSize: state.totalSize, selected: state.selection != .off)
+				}
+				Spacer(minLength: 4)
+				if state.priority == .high {
+					Image(systemName: "arrow.up.circle.fill").font(.caption2).foregroundStyle(Color.accentColor).help("High priority")
+				} else if state.priority == .low {
+					Image(systemName: "arrow.down.circle").font(.caption2).foregroundStyle(.secondary).help("Low priority")
+				} else if state.priority == nil {
+					Image(systemName: "arrow.up.arrow.down.circle").font(.caption2).foregroundStyle(.secondary).help("Mixed file priorities")
+				}
+				FileProgressBadge(torrentID: state.torrentID, fileIndices: state.fileIndices, totalSize: state.totalSize, selected: state.selection != .off)
+			}.contextMenu {
+				Menu("Priority") {
+					ForEach(TransferPriority.allCases.reversed()) { priority in
+						Button {
+							actions.setPriority(Set(state.fileIndices), priority)
+						} label: {
+							if state.priority == priority { Label(priority.label, systemImage: "checkmark") }
+							else { Text(priority.label) }
 						}
-						if node.original != node.path { Text("Original: \((node.original as NSString).lastPathComponent)").font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
 					}
-					Spacer()
-					if node.priority == .high {
-						Image(systemName: "arrow.up.circle.fill").font(.caption2).foregroundStyle(Color.accentColor).help("High priority")
-					} else if node.priority == .low {
-						Image(systemName: "arrow.down.circle").font(.caption2).foregroundStyle(.secondary).help("Low priority")
-					} else if node.priority == nil {
-						Image(systemName: "arrow.up.arrow.down.circle").font(.caption2).foregroundStyle(.secondary).help("Mixed file priorities")
-					}
-					Text(bytes(node.files.reduce(0) { $0 + $1.size })).font(.caption2).foregroundStyle(.secondary)
-				}.contextMenu {
-					Menu("Priority") {
-						ForEach(TransferPriority.allCases.reversed()) { priority in
-							Button {
-								let indices = Set(node.files.map(\.index))
-								let priorities = torrent.files.map { indices.contains($0.index) ? priority.rawValue : $0.priority.rawValue }
-								Task { await store.command("priorities", id: torrent.id, extra: ["priorities": priorities]) }
-							} label: {
-								if node.priority == priority { Label(priority.label, systemImage: "checkmark") }
-								else { Text(priority.label) }
-							}
-						}
-					}
-					Divider()
-					Button("Verify Local Data") { Task { await store.command("recheck", id: torrent.id, extra: ["files": node.files.map(\.index)]) } }.help("Hash complete pieces overlapping these files, including shared boundary bytes.")
-					Button("Rename Local \(node.isFolder ? "Folder" : "File")") { store.renamePath(node.path, torrent: torrent) }.help("Rename local contents while preserving the original torrent metadata.")
-					if !node.isFolder, let file = node.files.first, !file.pad {
-						Button("Repair from local file…") { store.repairFile(file.index, torrent: torrent) }.help("Repair this file from a local copy, preserving the source.")
-					}
+				}
+				Divider()
+				Button("Verify Local Data") { actions.recheck(state.fileIndices) }.help("Hash complete pieces overlapping these files, including shared boundary bytes.")
+				Button("Rename Local \(state.isFolder ? "Folder" : "File")") { actions.rename(state.path) }.help("Rename local contents while preserving the original torrent metadata.")
+				if let index = state.repairFileIndex {
+					Button("Repair from local file…") { actions.repair(index) }.help("Repair this file from a local copy, preserving the source.")
 				}
 			}
 		}
+	}
+}
+@MainActor private func completedBytes(torrentID: String, fileIndices: [Int], in store: TransferStore) -> Int64 {
+	guard let files = store.transfers.first(where: { $0.id == torrentID })?.files else { return 0 }
+	var total: Int64 = 0
+	for index in fileIndices {
+		if index < files.count, files[index].index == index {
+			total += files[index].done
+		} else if let file = files.first(where: { $0.index == index }) {
+			total += file.done
+		}
+	}
+	return total
+}
+private struct FileProgressBadge: View {
+	@EnvironmentObject private var store: TransferStore
+	var torrentID: String
+	var fileIndices: [Int]
+	var totalSize: Int64
+	var selected: Bool
+	var body: some View {
+		let done = completedBytes(torrentID: torrentID, fileIndices: fileIndices, in: store)
+		let complete = totalSize == 0 ? selected : done >= totalSize
+		if complete {
+			Image(systemName: "checkmark.circle.fill")
+				.font(.caption)
+				.foregroundStyle(.green)
+				.accessibilityLabel("Finished")
+				.help("Finished")
+		} else if selected && totalSize > 0 {
+			let percent = Int((Double(done) / Double(totalSize)) * 100)
+			Text("\(percent)%")
+				.font(.caption2)
+				.monospacedDigit()
+				.foregroundStyle(done > 0 ? Color.primary : .secondary)
+		}
+	}
+}
+private struct FileProgressDetail: View {
+	@EnvironmentObject private var store: TransferStore
+	var torrentID: String
+	var fileIndices: [Int]
+	var totalSize: Int64
+	var selected: Bool
+	var body: some View {
+		let done = completedBytes(torrentID: torrentID, fileIndices: fileIndices, in: store)
+		let complete = totalSize == 0 ? selected : done >= totalSize
+		let fraction = totalSize > 0 ? min(1, max(0, Double(done) / Double(totalSize))) : (selected ? 1 : 0)
+		HStack(spacing: 6) {
+			if selected || done > 0 {
+				GeometryReader { proxy in
+					ZStack(alignment: .leading) {
+						Capsule().fill(.quaternary)
+						if fraction > 0 {
+							Capsule().fill(complete ? Color.green : Color.accentColor)
+								.frame(width: max(2, proxy.size.width * fraction))
+						}
+					}
+				}
+				.frame(width: 48, height: 3)
+				.accessibilityHidden(true)
+			}
+			if complete {
+				Text(bytes(totalSize)).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+			} else if !selected && done == 0 {
+				Text("Skipped · \(bytes(totalSize))").font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+			} else {
+				Text("\(bytes(done)) / \(bytes(totalSize))").font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+			}
+		}.lineLimit(1)
 	}
 }
 struct MixedCheckbox: NSViewRepresentable {
