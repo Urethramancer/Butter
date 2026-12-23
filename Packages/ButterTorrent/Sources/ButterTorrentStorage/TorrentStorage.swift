@@ -512,8 +512,50 @@ final class StorageState: @unchecked Sendable {
 		guard lhs.count == rhs.count else { return false }
 		return zip(lhs, rhs).allSatisfy { $0.index == $1.index && $0.generation == $1.generation && $0.stamp.sameContent($1.stamp) }
 	}
+	private func readRange(piece: Int, offset: Int, count: Int, overlay: [Int: (StorageDirectory, String)] = [:], check: () throws -> Void) throws -> Data {
+		let size = try layout.length(of: piece)
+		guard offset >= 0, count > 0, offset <= size, count <= size - offset else { throw StorageFailure.invalid("piece block range") }
+		let raw = malloc(count)
+		guard let raw else { throw diskError("Cannot allocate read buffer", code: ENOMEM) }
+		var result = Data(bytesNoCopy: raw, count: count, deallocator: .free)
+		try result.withUnsafeMutableBytes { buffer in
+			var cursor = 0
+			var openFileIndex = -1
+			var openDescriptor: Int32 = -1
+			defer { if openDescriptor >= 0 { close(openDescriptor) } }
+			for chunkOffset in stride(from: 0, to: count, by: 1_048_576) {
+				let chunkCount = min(1_048_576, count - chunkOffset)
+				let segments = try layout.segments(piece: piece, offset: offset + chunkOffset, count: chunkCount)
+				for segment in segments {
+					try check()
+					if segment.padding {
+						if segment.count > 0 { memset(buffer.baseAddress!.advanced(by: cursor), 0, segment.count) }
+						cursor += segment.count
+						continue
+					}
+					if openFileIndex != segment.file {
+						if openDescriptor >= 0 { close(openDescriptor); openDescriptor = -1; openFileIndex = -1 }
+						let (directory, path) = overlay[segment.file] ?? location(segment.file)
+						openDescriptor = try directory.openFile(path)
+						openFileIndex = segment.file
+					}
+					var done = 0
+					while done < segment.count {
+						try check()
+						let chunk = min(262144, segment.count - done)
+						let slice = UnsafeMutableRawBufferPointer(start: buffer.baseAddress!.advanced(by: cursor + done), count: chunk)
+						let readCount = try StorageDirectory.read(openDescriptor, offset: segment.offset + Int64(done), into: slice)
+						guard readCount > 0 else { throw StorageFailure.invalid("short payload read") }
+						done += readCount
+					}
+					cursor += segment.count
+				}
+			}
+		}
+		return result
+	}
 	private func trustedBytes(_ piece: Int, offset: Int, count: Int, before: [StorageFileObservation], check: () throws -> Void) throws -> Data {
-		let bytes = try read(piece: piece, offset: offset, count: count, verifiedOnly: false, check: check)
+		let bytes = try readRange(piece: piece, offset: offset, count: count, check: check)
 		guard observationsMatchContent(try observe(piece: piece), before) else { throw StorageFailure.invalid("payload changed during read") }
 		return bytes
 	}

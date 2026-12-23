@@ -210,4 +210,27 @@ import ButterTorrentMetadata
 			#expect(state.integrityGeneration == generation)
 		}
 	}
+	@Test func trustedVerifiedReadSupportsPiecesLargerThanOneMiB() async throws {
+		try await storageFixture { root in
+			let pieceLength = 2_097_152
+			let payload = Data((0..<pieceLength).map { UInt8(($0 * 31 + $0 / 131) % 251) })
+			let hash = TorrentHasher.hash(payload).sha1
+			let info: [Data: BencodeValue] = [
+				Data("name".utf8): .bytes(Data("large.bin".utf8)),
+				Data("length".utf8): .integer(Int64(pieceLength)),
+				Data("piece length".utf8): .integer(Int64(pieceLength)),
+				Data("pieces".utf8): .bytes(hash)
+			]
+			let metadata = try TorrentMetadata(BencodeValue.dictionary([Data("info".utf8): .dictionary(info)]).encoded())
+			let storage = try await TorrentStorage.open(metadata: metadata, destination: root.appendingPathComponent("data"), stateDirectory: root.appendingPathComponent("state"), readPolicy: .trustedVerified)
+			for offset in stride(from: 0, to: pieceLength, by: 1_048_576) {
+				try await storage.write(piece: 0, offset: offset, data: payload[offset..<(offset + 1_048_576)])
+			}
+			#expect(try await storage.verify(piece: 0))
+			let read = try await storage.readVerifiedPiece(0)
+			#expect(read == payload)
+			#expect(try await storage.snapshot().verifiedPieces == [0])
+			try await storage.shutdown()
+		}
+	}
 }
