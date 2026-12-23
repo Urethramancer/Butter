@@ -62,7 +62,14 @@ struct TorrentInspector: View {
 		VStack {
 			TextField("Search current or original names", text: $search).textFieldStyle(.roundedBorder).padding(.horizontal).accessibilityLabel("Search files").help("Filter files by their current or original names.")
 			if torrent.metadata {
-				ScrollView { FileTree(torrent: torrent, search: search).padding(.horizontal) }
+				ScrollView {
+					FileTree(
+						state: FileTreeState(torrent: torrent, search: search, renamingPath: store.renamingPath),
+						store: store
+					)
+					.equatable()
+					.padding(.horizontal)
+				}
 			} else { ContentUnavailableView("Resolving metadata", systemImage: "hourglass", description: Text("File selection becomes available when metadata arrives.")) }
 		}.padding(.bottom)
 	}
@@ -137,15 +144,42 @@ struct FileNode: Identifiable {
 		return roots.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map { $0.build() }
 	}
 }
-private struct FileTree: View {
-	@EnvironmentObject private var store: TransferStore
-	var torrent: TransferSnapshot
+private struct FileTreeItem: Equatable {
+	var index: Int
+	var path: String
+	var original: String
+	var size: Int64
+	var selected: Bool
+	var priority: TransferPriority
+	init(_ file: TransferFile) {
+		index = file.index; path = file.path; original = file.original
+		size = file.size; selected = file.selected; priority = file.priority
+	}
+	var transferFile: TransferFile {
+		TransferFile(index: index, path: path, original: original, size: size, done: 0, selected: selected, pad: false, priority: priority)
+	}
+}
+private struct FileTreeState: Equatable {
+	var torrentID: String
+	var items: [FileTreeItem]
 	var search: String
+	var renamingPath: RenamePathTarget?
+	init(torrent: TransferSnapshot, search: String, renamingPath: RenamePathTarget?) {
+		torrentID = torrent.id
+		items = torrent.files.compactMap { $0.pad ? nil : FileTreeItem($0) }
+		self.search = search
+		self.renamingPath = renamingPath?.torrentID == torrent.id ? renamingPath : nil
+	}
+}
+private struct FileTree: View, Equatable {
+	var state: FileTreeState
+	var store: TransferStore
 	@State private var collapsed = Set<String>()
+	static func == (lhs: Self, rhs: Self) -> Bool { lhs.state == rhs.state }
 	var body: some View {
 		let store = store
-		let torrentID = torrent.id
-		let renaming = store.renamingPath
+		let torrentID = state.torrentID
+		let renaming = state.renamingPath
 		let actions = FileRowActions(
 			toggleExpanded: { id in
 				if collapsed.contains(id) { collapsed.remove(id) } else { collapsed.insert(id) }
@@ -175,7 +209,7 @@ private struct FileTree: View {
 			}
 		)
 		LazyVStack(alignment: .leading, spacing: 4) {
-			ForEach(FileTreeEntry.visible(FileNode.tree(torrent.files.filter { !$0.pad }), search: search, collapsed: collapsed)) { entry in
+			ForEach(FileTreeEntry.visible(FileNode.tree(state.items.map(\.transferFile)), search: state.search, collapsed: collapsed)) { entry in
 				let target = RenamePathTarget(torrentID: torrentID, path: entry.node.path)
 				FileNodeRow(
 					state: FileRowState(
@@ -296,7 +330,7 @@ private struct FileNodeRow: View, Equatable {
 				}
 				FileProgressBadge(torrentID: state.torrentID, fileIndices: state.fileIndices, totalSize: state.totalSize, selected: state.selection != .off)
 			}.contextMenu {
-				Menu("Priority") {
+				Section("Priority") {
 					ForEach(TransferPriority.allCases.reversed()) { priority in
 						Button {
 							actions.setPriority(Set(state.fileIndices), priority)
